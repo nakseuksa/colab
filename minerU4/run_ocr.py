@@ -57,6 +57,8 @@ CELL4_PATH = SCRIPT_DIR / "Cell4.py"
 
 DEFAULT_SESSION = "mineru"
 DEFAULT_GPU = "L4"
+DEFAULT_GPU_RETRIES = 3
+DEFAULT_GPU_RETRY_DELAY = 10.0
 DEFAULT_DRIVE_MOUNT = "/content/drive"
 DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive"
 DEFAULT_DRIVE_WORK_ROOT = "/content/drive/MyDrive/mineru_ocr_jobs"
@@ -65,6 +67,15 @@ DEFAULT_LOCAL_MODELS_DIR = "/content/mineru_models"
 DEFAULT_ENV_STATE_FILE = "/content/mineru_env.json"
 DEFAULT_LOCAL_OUT = Path("./ocr_outputs")
 DEFAULT_LOG_DIR = SCRIPT_DIR / "log"
+
+# Google Colab CLI (`google-colab-cli`) 官方支持的 GPU 列表及说明
+COLAB_SUPPORTED_GPUS: list[tuple[str, str]] = [
+    ("T4", "NVIDIA Tesla T4 (15 GB, 算力消耗低、通常最容易抢到)"),
+    ("L4", "NVIDIA L4 (22.5 GB, 性能与性价比均衡，默认)"),
+    ("A100", "NVIDIA A100 (40/80 GB, 高速推理，算力消耗较高)"),
+    ("H100", "NVIDIA H100 (80 GB, 旗舰算力，库存较稀缺)"),
+    ("G4", "NVIDIA G4 (RTX PRO / Blackwell 架构)"),
+]
 
 PROBE_MARKER = "__MINERU_PROBE__:"
 CHECK_PDF_MARKER = "__MINERU_PDF_CHECK__:"
@@ -413,7 +424,7 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path, logger: RunLogger | None = 
 
 
 class ColabRunner:
-    """封装 google-colab-cli (colab) 的调用、流式日志、耗时统计与远程探测。"""
+    """封装 google-colab-cli (colab) 的调用、流式日志、耗时统计、抢卡重试与远程探测。"""
 
     def __init__(
         self,
@@ -422,15 +433,23 @@ class ColabRunner:
         gpu: str,
         logger: RunLogger,
         high_mem: bool = False,
+        gpu_retries: int = DEFAULT_GPU_RETRIES,
+        gpu_retry_delay: float = DEFAULT_GPU_RETRY_DELAY,
+        gpu_fallback: list[str] | None = None,
         dry_run: bool = False,
     ) -> None:
         self.colab_bin = colab_bin
         self.session = session
+        self.requested_gpu = gpu
         self.gpu = gpu
         self.logger = logger
         self.high_mem = high_mem
+        self.gpu_retries = max(1, gpu_retries)
+        self.gpu_retry_delay = max(0.0, gpu_retry_delay)
+        self.gpu_fallback = [g.strip() for g in (gpu_fallback or []) if g.strip()]
         self.dry_run = dry_run
         self.session_active = False
+        self.gpu_attempts: list[dict[str, Any]] = []
 
     def verify_cli_available(self) -> None:
         if self.dry_run:
@@ -558,15 +577,208 @@ class ColabRunner:
         args.extend(["-f", str(script_path)])
         self._run_stream(args, stage=stage, capture=False, check=True)
 
+    def _discover_supported_gpus(self) -> list[tuple[str, str]]:
+        """结合内置官方列表与 `colab new --help` 动态探测支持的 GPU 类型。"""
+        catalog: list[tuple[str, str]] = list(COLAB_SUPPORTED_GPUS)
+        known_upper = {name.upper() for name, _ in catalog}
+        if self.dry_run:
+            return catalog
+        res = self._run_stream(["new", "--help"], stage="GPU_HELP", capture=True, check=False)
+        help_text = f"{res.stdout}\n{res.stderr}"
+        # 兼容形如 `--gpu {T4,L4,A100,H100,G4}` 或 `T4, L4, A100, ...` 的帮助输出
+        m = re.search(r"--gpu[^\n]*?\{([^}]+)\}", help_text)
+        if m:
+            for item in m.group(1).split(","):
+                token = item.strip()
+                if token and token.upper() not in known_upper and token.lower() != "none":
+                    catalog.append((token, "Colab CLI 帮助信息中列出的 GPU"))
+                    known_upper.add(token.upper())
+        return catalog
+
+    @staticmethod
+    def _is_auth_error(text: str) -> bool:
+        lower = text.lower()
+        return any(k in lower for k in ("not authenticated", "login", "oauth", "credential", "unauthorized"))
+
+    @staticmethod
+    def _is_invalid_gpu_error(text: str) -> bool:
+        lower = text.lower()
+        return any(
+            k in lower
+            for k in ("invalid choice", "unsupported gpu", "unknown gpu", "invalid gpu", "not a valid gpu")
+        )
+
+    def _prompt_gpu_switch(self, failed_gpus: set[str]) -> str | None:
+        """展示 Colab 支持的 GPU 列表并交互式询问用户是否更换 GPU。
+
+        返回:
+            新的 GPU 名称（或当前 GPU 表示继续重试）；返回 None 表示用户放弃退出。
+        """
+        catalog = self._discover_supported_gpus()
+        failed_upper = {g.upper() for g in failed_gpus}
+        current_upper = self.gpu.upper()
+
+        lines = [
+            f"\n❌ GPU `{self.gpu}` 连续尝试 {self.gpu_retries} 次仍未抢到。",
+            "\n📋 Colab CLI 支持的 GPU 列表:",
+        ]
+        for idx, (gpu_name, desc) in enumerate(catalog, start=1):
+            tags: list[str] = []
+            if gpu_name.upper() == current_upper:
+                tags.append("当前")
+            if gpu_name.upper() in failed_upper:
+                tags.append("已失败")
+            tag_str = f"  [{' / '.join(tags)}]" if tags else ""
+            lines.append(f"  [{idx}] {gpu_name:<5} - {desc}{tag_str}")
+        lines.append("  [0] none  - 不使用 GPU（CPU 运行时，MinerU 推理极慢，仅作兜底）")
+        self.logger.warn("SESSION_NEW", "\n".join(lines))
+        self.logger.json_block(
+            "INFO",
+            "SESSION_NEW",
+            "GPU 抢占耗尽，等待用户决策",
+            {
+                "current_gpu": self.gpu,
+                "failed_gpus": sorted(failed_gpus),
+                "supported_gpus": [g for g, _ in catalog],
+            },
+        )
+
+        prompt = (
+            f"\n是否更换 GPU 继续尝试？请输入编号(1-{len(catalog)}/0)或 GPU 名称 "
+            f"（输入 r 继续重试 {self.gpu}，直接回车或输入 n/q 退出）: "
+        )
+        while True:
+            try:
+                choice = input(prompt).strip()
+            except EOFError:
+                self.logger.warn("SESSION_NEW", "检测到非交互终端 (EOF)，无法询问更换 GPU，自动终止。")
+                return None
+
+            self.logger.debug("SESSION_NEW", f"用户 GPU 选择输入: {choice!r}")
+            if not choice or choice.lower() in ("n", "no", "q", "quit", "exit"):
+                self.logger.info("SESSION_NEW", "用户选择不再更换 GPU，结束本次任务。")
+                return None
+            if choice.lower() in ("r", "retry"):
+                self.logger.info("SESSION_NEW", f"🔄 用户选择继续重试当前 GPU: {self.gpu}")
+                return self.gpu
+            if choice == "0" or choice.lower() in ("none", "cpu"):
+                self.logger.info("SESSION_NEW", "🔄 用户选择切换为 CPU 运行时 (GPU=none)")
+                return "none"
+            if choice.isdigit():
+                idx = int(choice)
+                if 1 <= idx <= len(catalog):
+                    selected = catalog[idx - 1][0]
+                    self.logger.info("SESSION_NEW", f"🔄 用户选择更换 GPU: {self.gpu} -> {selected}")
+                    return selected
+                self.logger.warn("SESSION_NEW", f"⚠️ 编号超出范围: {idx}（有效范围 0-{len(catalog)}）")
+                continue
+
+            # 支持直接输入 GPU 名称（不区分大小写；若不在内置列表也允许作为自定义名称透传）
+            matched = next((name for name, _ in catalog if name.upper() == choice.upper()), None)
+            selected = matched if matched is not None else choice
+            self.logger.info("SESSION_NEW", f"🔄 用户选择更换 GPU: {self.gpu} -> {selected}")
+            return selected
+
     def new_session(self) -> None:
-        args = ["new", "-s", self.session]
-        if self.gpu and self.gpu.lower() != "none":
-            args.extend(["--gpu", self.gpu])
-        if self.high_mem:
-            args.append("--high-mem")
-        self.logger.info("SESSION", f"🚀 正在创建 Colab 会话 `{self.session}` (GPU={self.gpu})...")
-        self._run_stream(args, stage="SESSION_NEW", capture=False, check=True)
-        self.session_active = True
+        if self.dry_run:
+            args = ["new", "-s", self.session]
+            if self.gpu and self.gpu.lower() != "none":
+                args.extend(["--gpu", self.gpu])
+            if self.high_mem:
+                args.append("--high-mem")
+            self.logger.info(
+                "SESSION",
+                f"🚀 正在创建 Colab 会话 `{self.session}` (GPU={self.gpu}, 最多重试 {self.gpu_retries} 次)...",
+            )
+            self._run_stream(args, stage="SESSION_NEW", capture=False, check=True)
+            self.session_active = True
+            return
+
+        failed_gpus: set[str] = set()
+        fallback_queue = list(self.gpu_fallback)
+
+        while True:
+            cur_gpu = self.gpu
+            args = ["new", "-s", self.session]
+            if cur_gpu and cur_gpu.lower() != "none":
+                args.extend(["--gpu", cur_gpu])
+            if self.high_mem:
+                args.append("--high-mem")
+
+            last_err_tail = ""
+            for attempt in range(1, self.gpu_retries + 1):
+                self.logger.info(
+                    "SESSION",
+                    f"🚀 正在创建 Colab 会话 `{self.session}` (GPU={cur_gpu}，第 {attempt}/{self.gpu_retries} 次尝试)...",
+                )
+                t0 = time.monotonic()
+                res = self._run_stream(args, stage="SESSION_NEW", capture=False, check=False)
+                elapsed = round(time.monotonic() - t0, 2)
+                combined_out = f"{res.stdout}\n{res.stderr}".strip()
+                last_err_tail = "\n".join(combined_out.splitlines()[-5:]) if combined_out else ""
+
+                self.gpu_attempts.append(
+                    {
+                        "gpu": cur_gpu,
+                        "attempt": attempt,
+                        "max_attempts": self.gpu_retries,
+                        "returncode": res.returncode,
+                        "elapsed_s": elapsed,
+                        "error_tail": "" if res.returncode == 0 else last_err_tail,
+                    }
+                )
+
+                if res.returncode == 0:
+                    self.logger.info(
+                        "SESSION",
+                        f"✅ Colab 会话 `{self.session}` 创建成功 (GPU={cur_gpu}，第 {attempt} 次尝试，耗时 {elapsed:.1f}s)",
+                    )
+                    self.session_active = True
+                    return
+
+                if self._is_auth_error(combined_out):
+                    raise PipelineError(f"Colab CLI 认证异常，请先登录认证:\n{last_err_tail}")
+
+                if self._is_invalid_gpu_error(combined_out):
+                    self.logger.warn("SESSION_NEW", f"⚠️ Colab CLI 不识别 GPU 类型 `{cur_gpu}`，跳过后续重试。")
+                    break
+
+                self.logger.warn(
+                    "SESSION_NEW",
+                    f"⚠️ 申请 GPU={cur_gpu} 失败 (第 {attempt}/{self.gpu_retries} 次，exit={res.returncode}，耗时 {elapsed:.1f}s)",
+                )
+                if attempt < self.gpu_retries and self.gpu_retry_delay > 0:
+                    self.logger.info(
+                        "SESSION_NEW",
+                        f"⏳ 等待 {self.gpu_retry_delay:g}s 后进行第 {attempt + 1}/{self.gpu_retries} 次抢卡尝试...",
+                    )
+                    time.sleep(self.gpu_retry_delay)
+
+            failed_gpus.add(cur_gpu)
+
+            # 若配置了 --gpu-fallback，优先按顺序自动切换
+            next_fallback: str | None = None
+            while fallback_queue:
+                cand = fallback_queue.pop(0)
+                if cand.upper() not in {g.upper() for g in failed_gpus}:
+                    next_fallback = cand
+                    break
+
+            if next_fallback is not None:
+                self.logger.info(
+                    "SESSION_NEW",
+                    f"🔄 GPU `{cur_gpu}` 多次尝试失败，按 --gpu-fallback 自动切换至 `{next_fallback}`...",
+                )
+                self.gpu = next_fallback
+                continue
+
+            next_gpu = self._prompt_gpu_switch(failed_gpus)
+            if next_gpu is None:
+                raise PipelineError(
+                    f"未能抢到可用 GPU（已尝试: {', '.join(sorted(failed_gpus))}），"
+                    f"最后错误:\n{last_err_tail or '(无额外输出)'}"
+                )
+            self.gpu = next_gpu
 
     def mount_drive(self, drive_mount: str) -> None:
         args = ["drivemount", "-s", self.session]
@@ -1104,7 +1316,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     session_group.add_argument(
         "--gpu",
         default=os.environ.get("COLAB_GPU", DEFAULT_GPU),
-        help=f"新建会话时的 GPU 类型，如 T4/L4/A100/H100（默认: {DEFAULT_GPU}）",
+        help=f"新建会话时的 GPU 类型，支持 T4/L4/A100/H100/G4/none（默认: {DEFAULT_GPU}）",
+    )
+    session_group.add_argument(
+        "--gpu-retries",
+        type=int,
+        default=int(os.environ.get("COLAB_GPU_RETRIES", str(DEFAULT_GPU_RETRIES))),
+        help=f"抢占同一 GPU 失败时的最大尝试次数（默认: {DEFAULT_GPU_RETRIES}）",
+    )
+    session_group.add_argument(
+        "--gpu-retry-delay",
+        type=float,
+        default=float(os.environ.get("COLAB_GPU_RETRY_DELAY", str(DEFAULT_GPU_RETRY_DELAY))),
+        help=f"两次抢卡尝试之间的等待秒数（默认: {DEFAULT_GPU_RETRY_DELAY:g}）",
+    )
+    session_group.add_argument(
+        "--gpu-fallback",
+        default=os.environ.get("COLAB_GPU_FALLBACK", ""),
+        help="可选的自动备选 GPU 顺序（逗号分隔，如 `T4,A100`）；未指定或全部用尽后会展示支持列表并询问是否更换",
     )
     session_group.add_argument(
         "--high-mem",
@@ -1245,6 +1474,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
 
     args = parser.parse_args(argv)
+    if args.gpu_retries <= 0:
+        parser.error("--gpu-retries 必须为正整数")
+    if args.gpu_retry_delay < 0:
+        parser.error("--gpu-retry-delay 不能为负数")
     if args.batch_size <= 0:
         parser.error("--batch-size 必须为正整数")
     if args.total_pages < 0:
@@ -1277,12 +1510,16 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("LOG", f"📝 日志文件: {logger.log_path}")
     log_run_metadata(logger, args, raw_argv)
 
+    gpu_fallback_list = [g.strip() for g in re.split(r"[,，\s]+", args.gpu_fallback) if g.strip()]
     runner = ColabRunner(
         colab_bin=args.colab_bin,
         session=args.session,
         gpu=args.gpu,
         logger=logger,
         high_mem=args.high_mem,
+        gpu_retries=args.gpu_retries,
+        gpu_retry_delay=args.gpu_retry_delay,
+        gpu_fallback=gpu_fallback_list,
         dry_run=args.dry_run,
     )
 
@@ -1427,6 +1664,9 @@ def main(argv: list[str] | None = None) -> int:
             "status": final_status,
             "exit_code": exit_code,
             "total_elapsed_s": round(time.monotonic() - run_t0, 2),
+            "requested_gpu": runner.requested_gpu,
+            "active_gpu": runner.gpu,
+            "gpu_attempts": runner.gpu_attempts,
             "log_file": str(logger.log_path) if logger.log_path is not None else None,
             "jobs": job_summaries,
             "error": final_error,
