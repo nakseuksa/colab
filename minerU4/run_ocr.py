@@ -9,6 +9,8 @@
    依次执行 Cell3.py（分批 OCR）与 Cell4.py（按页码数值顺序合并为 full_book.md + images/）。
 4. 在 Colab 本地高速盘将合并结果打包为单个 ZIP，经 colab download 高速拉取到本地后自动校验并安全解压。
 5. 默认保持会话以便连续处理后续文件；传入 --stop 可在完成后自动释放 GPU 资源。
+6. 全链路透明日志：自动在 log/ 目录下按命名规则落盘完整运行日志（含环境元数据、每条 colab 命令与耗时、
+   远程标准输出/错误、JSON 状态快照、异常堆栈与最终汇总），并维护 log/latest.log 软链，便于回溯或交给 AI 排障。
 
 示例:
     # 交互式输入 PDF 文件名
@@ -30,18 +32,22 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
+import platform
 import posixpath
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import time
+import traceback
 import zipfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TextIO
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 CELL1_PATH = SCRIPT_DIR / "Cell1.py"
@@ -58,6 +64,7 @@ DEFAULT_DRIVE_MODELS_DIR = "/content/drive/MyDrive/mineru_home/models"
 DEFAULT_LOCAL_MODELS_DIR = "/content/mineru_models"
 DEFAULT_ENV_STATE_FILE = "/content/mineru_env.json"
 DEFAULT_LOCAL_OUT = Path("./ocr_outputs")
+DEFAULT_LOG_DIR = SCRIPT_DIR / "log"
 
 PROBE_MARKER = "__MINERU_PROBE__:"
 CHECK_PDF_MARKER = "__MINERU_PDF_CHECK__:"
@@ -99,6 +106,189 @@ def sanitize_job_name(name: str) -> str:
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", name.strip())
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     return cleaned or "document"
+
+
+def sanitize_log_token(token: str, max_len: int = 48) -> str:
+    """将日志文件名片段清洗为无空格、跨平台安全且紧凑的标识。"""
+    cleaned = sanitize_job_name(token).replace(" ", "_")
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip("_")
+    return cleaned or "run"
+
+
+def build_log_tag(
+    raw_inputs: list[str],
+    *,
+    custom_name: str | None = None,
+    stop_only: bool = False,
+    list_drive: bool = False,
+) -> str:
+    """按统一命名规则生成日志任务标签。"""
+    if stop_only:
+        return "stop"
+    if list_drive:
+        return "list_drive"
+    if not raw_inputs:
+        return "interactive"
+    if custom_name:
+        return sanitize_log_token(custom_name)
+    first_raw = raw_inputs[0].strip().strip('"').strip("'")
+    first_stem = PurePosixPath(first_raw).stem or first_raw
+    first_token = sanitize_log_token(first_stem, max_len=40)
+    if len(raw_inputs) == 1:
+        return first_token
+    return f"{first_token}_etc{len(raw_inputs)}"
+
+
+class RunLogger:
+    """全链路结构化日志记录器（控制台保持清爽，文件落盘完整时间戳、命令、远程输出与 JSON 快照）。
+
+    日志文件命名规则:
+        <YYYYMMDD_HHMMSS>_<session>_<target>[_dryrun].log
+    默认输出至 `<脚本目录>/log/`（不存在自动创建），并同步更新 `log/latest.log` 软链。
+    """
+
+    def __init__(
+        self,
+        log_dir: Path,
+        session: str,
+        tag: str,
+        *,
+        dry_run: bool = False,
+        enabled: bool = True,
+    ) -> None:
+        self.log_dir = log_dir.resolve()
+        self.session_token = sanitize_log_token(session, max_len=24)
+        self.tag_token = sanitize_log_token(tag, max_len=48)
+        self.dry_run = dry_run
+        self.enabled = enabled
+        self.started_dt = datetime.datetime.now().astimezone()
+        self.ts_prefix = self.started_dt.strftime("%Y%m%d_%H%M%S")
+        self.log_path: Path | None = None
+        self._fp: TextIO | None = None
+
+        if self.enabled:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+            self.log_path = self._allocate_path(self.tag_token)
+            self._open_file(self.log_path)
+            self._update_latest_symlink()
+            self._write_raw("=" * 80 + "\n")
+            self._write_raw("MINERU 4.0 OCR PIPELINE RUN LOG\n")
+            self._write_raw("=" * 80 + "\n")
+
+    def _build_filename(self, tag_token: str, suffix: str = "") -> str:
+        dry_part = "_dryrun" if self.dry_run else ""
+        return f"{self.ts_prefix}_{self.session_token}_{tag_token}{dry_part}{suffix}.log"
+
+    def _allocate_path(self, tag_token: str) -> Path:
+        candidate = self.log_dir / self._build_filename(tag_token)
+        if not candidate.exists():
+            return candidate
+        pid_candidate = self.log_dir / self._build_filename(tag_token, f"_p{os.getpid()}")
+        if not pid_candidate.exists():
+            return pid_candidate
+        idx = 2
+        while True:
+            numbered = self.log_dir / self._build_filename(tag_token, f"_p{os.getpid()}_{idx}")
+            if not numbered.exists():
+                return numbered
+            idx += 1
+
+    def _open_file(self, path: Path) -> None:
+        self._fp = path.open("a", encoding="utf-8", buffering=1)
+
+    def _update_latest_symlink(self) -> None:
+        if not self.enabled or self.log_path is None:
+            return
+        latest = self.log_dir / "latest.log"
+        try:
+            if latest.is_symlink() or latest.exists():
+                latest.unlink()
+            latest.symlink_to(self.log_path.name)
+        except OSError:
+            pass
+
+    def rename_tag(self, new_tag: str) -> None:
+        """在交互模式确定目标 PDF 后，按最终任务名重命名日志文件。"""
+        if not self.enabled or self.log_path is None:
+            return
+        new_token = sanitize_log_token(new_tag, max_len=48)
+        if new_token == self.tag_token:
+            return
+        old_path = self.log_path
+        new_path = self._allocate_path(new_token)
+        self.debug("LOG", f"重命名日志文件: {old_path.name} -> {new_path.name}")
+        if self._fp is not None:
+            self._fp.flush()
+            self._fp.close()
+            self._fp = None
+        try:
+            old_path.rename(new_path)
+            self.tag_token = new_token
+            self.log_path = new_path
+        except OSError:
+            self.log_path = old_path
+        self._open_file(self.log_path)
+        self._update_latest_symlink()
+
+    def _now_str(self) -> str:
+        now = datetime.datetime.now()
+        return now.strftime("%Y-%m-%d %H:%M:%S.") + f"{now.microsecond // 1000:03d}"
+
+    def _write_raw(self, text: str) -> None:
+        if self._fp is not None:
+            self._fp.write(text)
+            self._fp.flush()
+
+    def log(
+        self,
+        level: str,
+        stage: str,
+        message: str,
+        *,
+        console: bool = False,
+        stream: TextIO = sys.stdout,
+    ) -> None:
+        if self.enabled and self._fp is not None:
+            ts = self._now_str()
+            lines = message.splitlines() or [""]
+            buf = "".join(f"{ts} [{level:<5}] [{stage}] {line}\n" for line in lines)
+            self._write_raw(buf)
+        if console:
+            print(message, file=stream, flush=True)
+
+    def info(self, stage: str, message: str, *, console: bool = True) -> None:
+        self.log("INFO", stage, message, console=console, stream=sys.stdout)
+
+    def warn(self, stage: str, message: str, *, console: bool = True) -> None:
+        self.log("WARN", stage, message, console=console, stream=sys.stdout)
+
+    def error(self, stage: str, message: str, *, console: bool = True) -> None:
+        self.log("ERROR", stage, message, console=console, stream=sys.stderr)
+
+    def debug(self, stage: str, message: str) -> None:
+        self.log("DEBUG", stage, message, console=False)
+
+    def remote_line(self, stage: str, line: str) -> None:
+        text = line.rstrip("\r\n")
+        self.log("INFO", f"{stage}:REMOTE", text, console=False)
+
+    def json_block(self, level: str, stage: str, label: str, data: Any) -> None:
+        if not self.enabled or self._fp is None:
+            return
+        pretty = json.dumps(data, indent=2, ensure_ascii=False, default=str)
+        self.log(level, stage, f"{label}:\n{pretty}", console=False)
+
+    def exception(self, stage: str, exc: BaseException) -> None:
+        tb = traceback.format_exc()
+        self.log("ERROR", stage, f"异常 {type(exc).__name__}: {exc}\n{tb.rstrip()}", console=False)
+
+    def close(self) -> None:
+        if self._fp is not None:
+            self._fp.flush()
+            self._fp.close()
+            self._fp = None
 
 
 def resolve_drive_pdf_path(raw_input: str, drive_mount: str, drive_root: str) -> str:
@@ -178,11 +368,12 @@ def extract_marker_json(output: str, marker: str) -> dict[str, Any] | None:
     return found
 
 
-def safe_extract_zip(zip_path: Path, dest_dir: Path) -> tuple[int, Path | None]:
+def safe_extract_zip(zip_path: Path, dest_dir: Path, logger: RunLogger | None = None) -> tuple[int, Path | None]:
     """防 Zip Slip 路径穿越地解压合并包，返回 (解压文件数, full_book.md 路径)。"""
     if not zip_path.exists() or zip_path.stat().st_size == 0:
         raise PipelineError(f"下载的压缩包不存在或为空: {zip_path}")
 
+    t0 = time.monotonic()
     dest_root = dest_dir.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
     extracted_count = 0
@@ -212,54 +403,78 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> tuple[int, Path | None]:
     except zipfile.BadZipFile as exc:
         raise PipelineError(f"下载的压缩包损坏，无法解压: {zip_path}") from exc
 
+    if logger is not None:
+        logger.debug(
+            "EXTRACT",
+            f"解压完成: zip={zip_path} ({format_bytes(zip_path.stat().st_size)}) -> "
+            f"{dest_root} | files={extracted_count} | md={md_path} | elapsed={time.monotonic() - t0:.2f}s",
+        )
     return extracted_count, md_path
 
 
 class ColabRunner:
-    """封装 google-colab-cli (colab) 的调用、流式日志与远程探测。"""
+    """封装 google-colab-cli (colab) 的调用、流式日志、耗时统计与远程探测。"""
 
     def __init__(
         self,
         colab_bin: str,
         session: str,
         gpu: str,
+        logger: RunLogger,
         high_mem: bool = False,
         dry_run: bool = False,
     ) -> None:
         self.colab_bin = colab_bin
         self.session = session
         self.gpu = gpu
+        self.logger = logger
         self.high_mem = high_mem
         self.dry_run = dry_run
         self.session_active = False
 
     def verify_cli_available(self) -> None:
         if self.dry_run:
+            self.logger.debug("CLI", f"dry-run 模式跳过 colab 可执行文件校验 ({self.colab_bin})")
             return
         if os.path.sep in self.colab_bin:
             if not (Path(self.colab_bin).is_file() and os.access(self.colab_bin, os.X_OK)):
                 raise PipelineError(f"指定的 colab 可执行文件不可用: {self.colab_bin}")
+            self.logger.debug("CLI", f"使用指定 colab 路径: {self.colab_bin}")
             return
-        if shutil.which(self.colab_bin) is None:
+        resolved = shutil.which(self.colab_bin)
+        if resolved is None:
             raise PipelineError(
                 f"未在 PATH 中找到 `{self.colab_bin}` 命令。\n"
                 "请先安装 google-colab-cli（例如: `uv tool install google-colab-cli` 或 `pip install google-colab-cli`），\n"
                 "或通过 `--colab-bin /path/to/colab` / 环境变量 `COLAB_BIN` 指定路径。"
             )
+        self.logger.debug("CLI", f"解析到 colab 命令: {resolved}")
 
     def _run_stream(
         self,
         args: list[str],
         *,
+        stage: str = "COLAB",
         stdin_text: str | None = None,
         capture: bool = False,
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [self.colab_bin, *args]
+        cmd_str = format_cmd(cmd)
         if self.dry_run:
-            print(f"[DRY-RUN] {format_cmd(cmd)}", flush=True)
+            self.logger.info(stage, f"[DRY-RUN] {cmd_str}")
+            if stdin_text is not None:
+                self.logger.debug(stage, f"[DRY-RUN] stdin ({len(stdin_text)} chars):\n{stdin_text.rstrip()}")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
+        self.logger.debug(
+            stage,
+            f"CMD_START capture={capture} stdin_chars={len(stdin_text) if stdin_text else 0} cmd={cmd_str}",
+        )
+        if stdin_text is not None:
+            self.logger.debug(stage, f"CMD_STDIN:\n{stdin_text.rstrip()}")
+
+        t0 = time.monotonic()
         if capture:
             proc = subprocess.run(
                 cmd,
@@ -268,9 +483,15 @@ class ColabRunner:
                 text=True,
                 check=False,
             )
+            elapsed = time.monotonic() - t0
+            self.logger.debug(stage, f"CMD_END rc={proc.returncode} elapsed={elapsed:.2f}s cmd={cmd_str}")
+            if proc.stdout:
+                self.logger.debug(stage, f"CMD_STDOUT:\n{proc.stdout.rstrip()}")
+            if proc.stderr:
+                self.logger.debug(stage, f"CMD_STDERR:\n{proc.stderr.rstrip()}")
             if check and proc.returncode != 0:
                 detail = (proc.stderr or proc.stdout or "").strip()
-                raise PipelineError(f"命令执行失败 (exit={proc.returncode}): {format_cmd(cmd)}\n{detail}")
+                raise PipelineError(f"命令执行失败 (exit={proc.returncode}): {cmd_str}\n{detail}")
             return proc
 
         proc_stream = subprocess.Popen(
@@ -289,18 +510,26 @@ class ColabRunner:
         lines: list[str] = []
         for line in proc_stream.stdout:
             lines.append(line)
+            # 所有远程输出（包含 marker JSON）均完整写入日志文件，便于 AI 排障
+            self.logger.remote_line(stage, line)
             if not line.startswith((PROBE_MARKER, CHECK_PDF_MARKER, LIST_PDF_MARKER, BUNDLE_MARKER)):
                 print(line, end="", flush=True)
         returncode = proc_stream.wait()
+        elapsed = time.monotonic() - t0
         combined = "".join(lines)
+        self.logger.debug(
+            stage,
+            f"CMD_END rc={returncode} elapsed={elapsed:.2f}s output_lines={len(lines)} cmd={cmd_str}",
+        )
         if check and returncode != 0:
-            raise PipelineError(f"命令执行失败 (exit={returncode}): {format_cmd(cmd)}")
+            raise PipelineError(f"命令执行失败 (exit={returncode}, 耗时 {elapsed:.1f}s): {cmd_str}")
         return subprocess.CompletedProcess(cmd, returncode, combined, "")
 
     def exec_code(
         self,
         code: str,
         *,
+        stage: str = "EXEC",
         timeout: int = 60,
         env_vars: dict[str, str] | None = None,
         capture: bool = True,
@@ -309,22 +538,25 @@ class ColabRunner:
         args = ["exec", "-s", self.session, "--timeout", str(timeout)]
         for k, v in (env_vars or {}).items():
             args.extend(["--env", f"{k}={v}"])
-        return self._run_stream(args, stdin_text=code, capture=capture, check=check)
+        return self._run_stream(args, stage=stage, stdin_text=code, capture=capture, check=check)
 
     def exec_file(
         self,
         script_path: Path,
         *,
+        stage: str,
         timeout: int = 0,
         env_vars: dict[str, str] | None = None,
     ) -> None:
         if not script_path.exists():
             raise PipelineError(f"找不到 Pipeline 脚本: {script_path}")
+        if env_vars:
+            self.logger.json_block("DEBUG", stage, f"传递给 {script_path.name} 的环境变量", env_vars)
         args = ["exec", "-s", self.session, "--timeout", str(timeout)]
         for k, v in (env_vars or {}).items():
             args.extend(["--env", f"{k}={v}"])
         args.extend(["-f", str(script_path)])
-        self._run_stream(args, capture=False, check=True)
+        self._run_stream(args, stage=stage, capture=False, check=True)
 
     def new_session(self) -> None:
         args = ["new", "-s", self.session]
@@ -332,16 +564,16 @@ class ColabRunner:
             args.extend(["--gpu", self.gpu])
         if self.high_mem:
             args.append("--high-mem")
-        print(f"🚀 正在创建 Colab 会话 `{self.session}` (GPU={self.gpu})...", flush=True)
-        self._run_stream(args, capture=False, check=True)
+        self.logger.info("SESSION", f"🚀 正在创建 Colab 会话 `{self.session}` (GPU={self.gpu})...")
+        self._run_stream(args, stage="SESSION_NEW", capture=False, check=True)
         self.session_active = True
 
     def mount_drive(self, drive_mount: str) -> None:
         args = ["drivemount", "-s", self.session]
         if posixpath.normpath(drive_mount) != DEFAULT_DRIVE_MOUNT:
             args.append(drive_mount)
-        print(f"💾 正在挂载 Google Drive -> {drive_mount} ...", flush=True)
-        self._run_stream(args, capture=False, check=True)
+        self.logger.info("DRIVE", f"💾 正在挂载 Google Drive -> {drive_mount} ...")
+        self._run_stream(args, stage="DRIVE_MOUNT", capture=False, check=True)
 
     def download(self, remote_path: str, local_path: Path) -> None:
         if not self.dry_run:
@@ -349,13 +581,18 @@ class ColabRunner:
             if local_path.exists():
                 local_path.unlink()
         args = ["download", "-s", self.session, remote_path, str(local_path)]
-        print(f"⬇️ 正在下载 {remote_path} -> {local_path} ...", flush=True)
-        self._run_stream(args, capture=False, check=True)
+        self.logger.info("DOWNLOAD", f"⬇️ 正在下载 {remote_path} -> {local_path} ...")
+        self._run_stream(args, stage="DOWNLOAD", capture=False, check=True)
+        if not self.dry_run and local_path.exists():
+            self.logger.debug(
+                "DOWNLOAD",
+                f"下载完成，本地文件大小: {format_bytes(local_path.stat().st_size)} ({local_path})",
+            )
 
     def stop_session(self) -> None:
         args = ["stop", "-s", self.session]
-        print(f"🛑 正在停止 Colab 会话 `{self.session}` 释放资源...", flush=True)
-        self._run_stream(args, capture=False, check=False)
+        self.logger.info("SESSION", f"🛑 正在停止 Colab 会话 `{self.session}` 释放资源...")
+        self._run_stream(args, stage="SESSION_STOP", capture=False, check=False)
         self.session_active = False
 
     def probe_session(
@@ -366,7 +603,7 @@ class ColabRunner:
     ) -> dict[str, Any] | None:
         """探测会话是否存活以及 Drive/MinerU/模型状态。返回 None 表示会话不存在或未连接。"""
         if self.dry_run:
-            print(f"[DRY-RUN] 探测会话 `{self.session}` 状态", flush=True)
+            self.logger.info("PROBE", f"[DRY-RUN] 探测会话 `{self.session}` 状态")
             return None
 
         probe_code = (
@@ -393,24 +630,28 @@ class ColabRunner:
             "}\n"
             f"print({PROBE_MARKER!r} + json.dumps(info, ensure_ascii=False), flush=True)\n"
         )
-        res = self.exec_code(probe_code, timeout=30, capture=True, check=False)
+        res = self.exec_code(probe_code, stage="PROBE", timeout=30, capture=True, check=False)
         if res.returncode != 0:
             err_text = (res.stderr or res.stdout or "").strip()
             lower_err = err_text.lower()
             if any(k in lower_err for k in ("not authenticated", "login", "oauth", "credential", "unauthorized")):
                 raise PipelineError(f"Colab CLI 认证异常，请先登录认证:\n{err_text}")
+            self.logger.debug("PROBE", f"探测返回非零 (rc={res.returncode})，判定会话不存在或未激活")
             return None
 
         combined = f"{res.stdout}\n{res.stderr}"
         parsed = extract_marker_json(combined, PROBE_MARKER)
         if parsed is None:
+            self.logger.warn("PROBE", "探测命令返回 0 但未解析到 PROBE_MARKER，将按未就绪处理。", console=False)
             return None
+        self.logger.json_block("DEBUG", "PROBE", "远程会话探测结果", parsed)
         self.session_active = True
         return parsed
 
 
 def ensure_environment_ready(
     runner: ColabRunner,
+    logger: RunLogger,
     *,
     drive_mount: str,
     drive_models_dir: str,
@@ -421,11 +662,11 @@ def ensure_environment_ready(
     need_mineru: bool = True,
 ) -> None:
     """确保 Colab 会话存活、Drive 已挂载，并按需运行 Cell1 & Cell2。"""
-    print(f"🔎 检查 Colab 会话 `{runner.session}` 状态...", flush=True)
+    logger.info("ENV", f"🔎 检查 Colab 会话 `{runner.session}` 状态...")
     state = runner.probe_session(drive_mount, local_models_dir, env_state_file)
 
     if state is None:
-        print(f"ℹ️ 未检测到活跃会话 `{runner.session}`，将自动新建并初始化。", flush=True)
+        logger.info("ENV", f"ℹ️ 未检测到活跃会话 `{runner.session}`，将自动新建并初始化。")
         runner.new_session()
         runner.mount_drive(drive_mount)
         state = {
@@ -437,32 +678,35 @@ def ensure_environment_ready(
         }
     else:
         gpu_desc = state.get("gpu") or "unknown"
-        print(
+        logger.info(
+            "ENV",
             f"✅ 复用已有会话 `{runner.session}` (GPU={gpu_desc}, "
             f"Drive={state['drive_mounted']}, MinerU={state['mineru_installed']}, "
             f"Models={state['models_ready']})",
-            flush=True,
         )
         if not state.get("drive_mounted"):
             runner.mount_drive(drive_mount)
 
     if not need_mineru:
+        logger.debug("ENV", "need_mineru=False，跳过 Cell1 / Cell2 检查")
         return
 
     if force_setup or not state.get("mineru_installed"):
-        print("\n=== Step 1/4: 安装依赖 (Cell1.py) ===", flush=True)
+        logger.info("CELL1", "\n=== Step 1/4: 安装依赖 (Cell1.py) ===")
         runner.exec_file(
             CELL1_PATH,
+            stage="CELL1",
             timeout=0,
             env_vars={"DRIVE_MOUNT_POINT": drive_mount},
         )
     else:
-        print("⏭️ 跳过 Cell1.py（MinerU 已安装）。", flush=True)
+        logger.info("CELL1", "⏭️ 跳过 Cell1.py（MinerU 已安装）。")
 
     if force_setup or not (state.get("models_ready") and state.get("env_state_ready")):
-        print("\n=== Step 2/4: 同步模型到本地高速盘并配置环境 (Cell2.py) ===", flush=True)
+        logger.info("CELL2", "\n=== Step 2/4: 同步模型到本地高速盘并配置环境 (Cell2.py) ===")
         runner.exec_file(
             CELL2_PATH,
+            stage="CELL2",
             timeout=0,
             env_vars={
                 "DRIVE_MODELS_DIR": drive_models_dir,
@@ -472,13 +716,18 @@ def ensure_environment_ready(
             },
         )
     else:
-        print("⏭️ 跳过 Cell2.py（本地高速盘模型与环境契约已就绪）。", flush=True)
+        logger.info("CELL2", "⏭️ 跳过 Cell2.py（本地高速盘模型与环境契约已就绪）。")
 
 
-def list_drive_pdfs(runner: ColabRunner, target_dir: str, max_depth: int = 2) -> list[dict[str, Any]]:
+def list_drive_pdfs(
+    runner: ColabRunner,
+    logger: RunLogger,
+    target_dir: str,
+    max_depth: int = 2,
+) -> list[dict[str, Any]]:
     """列出 Google Drive 指定目录下的 PDF 文件。"""
     if runner.dry_run:
-        print(f"[DRY-RUN] 列出云盘 PDF 目录: {target_dir}", flush=True)
+        logger.info("LIST_DRIVE", f"[DRY-RUN] 列出云盘 PDF 目录: {target_dir}")
         return []
 
     code = (
@@ -507,14 +756,16 @@ def list_drive_pdfs(runner: ColabRunner, target_dir: str, max_depth: int = 2) ->
         "                items.append({'path': str(fp), 'rel': str(fp.relative_to(base)), 'size': sz})\n"
         f"    print({LIST_PDF_MARKER!r} + json.dumps({{'exists': True, 'files': items}}, ensure_ascii=False), flush=True)\n"
     )
-    res = runner.exec_code(code, timeout=60, capture=True, check=True)
+    res = runner.exec_code(code, stage="LIST_DRIVE", timeout=60, capture=True, check=True)
     data = extract_marker_json(f"{res.stdout}\n{res.stderr}", LIST_PDF_MARKER)
     if not data or not data.get("exists"):
         raise PipelineError(f"云盘目录不存在: {target_dir}")
-    return list(data.get("files", []))
+    files = list(data.get("files", []))
+    logger.json_block("DEBUG", "LIST_DRIVE", f"目录 {target_dir} 扫描结果 ({len(files)} 个)", files)
+    return files
 
 
-def verify_remote_pdfs(runner: ColabRunner, jobs: list[OcrJob]) -> None:
+def verify_remote_pdfs(runner: ColabRunner, logger: RunLogger, jobs: list[OcrJob]) -> None:
     """在开始耗时 OCR 前统一校验所有目标 PDF 是否存在于 Google Drive。"""
     if runner.dry_run:
         return
@@ -536,15 +787,16 @@ def verify_remote_pdfs(runner: ColabRunner, jobs: list[OcrJob]) -> None:
         "        results.append({'path': p_str, 'exists': False, 'size': 0, 'suggestions': sugg})\n"
         f"print({CHECK_PDF_MARKER!r} + json.dumps({{'results': results}}, ensure_ascii=False), flush=True)\n"
     )
-    res = runner.exec_code(code, timeout=60, capture=True, check=True)
+    res = runner.exec_code(code, stage="VERIFY_PDF", timeout=60, capture=True, check=True)
     data = extract_marker_json(f"{res.stdout}\n{res.stderr}", CHECK_PDF_MARKER)
     if not data:
         raise PipelineError("无法解析远程 PDF 校验结果。")
+    logger.json_block("DEBUG", "VERIFY_PDF", "远程 PDF 校验结果", data)
 
     missing_msgs: list[str] = []
     for item in data["results"]:
         if item["exists"]:
-            print(f"📄 已确认云盘文件: {item['path']} ({format_bytes(item['size'])})", flush=True)
+            logger.info("VERIFY_PDF", f"📄 已确认云盘文件: {item['path']} ({format_bytes(item['size'])})")
         else:
             msg = f"❌ 云盘中找不到文件: {item['path']}"
             if item["suggestions"]:
@@ -555,13 +807,10 @@ def verify_remote_pdfs(runner: ColabRunner, jobs: list[OcrJob]) -> None:
         raise PipelineError("\n".join(missing_msgs))
 
 
-def pack_remote_merged_dir(runner: ColabRunner, job: OcrJob) -> dict[str, Any]:
+def pack_remote_merged_dir(runner: ColabRunner, logger: RunLogger, job: OcrJob) -> dict[str, Any]:
     """在 Colab 本地高速盘将合并后的 full_book.md + images/ 打包为单个 ZIP，加速下载。"""
     if runner.dry_run:
-        print(
-            f"[DRY-RUN] 打包 {job.remote_merged_dir} -> {job.remote_bundle_zip}",
-            flush=True,
-        )
+        logger.info("PACK", f"[DRY-RUN] 打包 {job.remote_merged_dir} -> {job.remote_bundle_zip}")
         return {"file_count": 0, "size_bytes": 0, "image_count": 0, "has_md": True}
 
     pack_code = (
@@ -605,28 +854,30 @@ def pack_remote_merged_dir(runner: ColabRunner, job: OcrJob) -> dict[str, Any]:
         "}\n"
         f"print({BUNDLE_MARKER!r} + json.dumps(info, ensure_ascii=False), flush=True)\n"
     )
-    res = runner.exec_code(pack_code, timeout=0, capture=False, check=True)
+    res = runner.exec_code(pack_code, stage="PACK", timeout=0, capture=False, check=True)
     info = extract_marker_json(res.stdout, BUNDLE_MARKER)
     if not info:
         raise PipelineError(f"远程打包完成但未能读取打包元信息: {job.remote_bundle_zip}")
-    print(
+    logger.json_block("DEBUG", "PACK", "远程打包元信息", info)
+    logger.info(
+        "PACK",
         f"✅ 远程打包完成: {info['file_count']} 个文件（含 {info['image_count']} 张图片），"
         f"压缩包大小 {format_bytes(info['size_bytes'])}",
-        flush=True,
     )
     return info
 
 
-def cleanup_remote_bundle(runner: ColabRunner, remote_bundle_zip: str) -> None:
+def cleanup_remote_bundle(runner: ColabRunner, logger: RunLogger, remote_bundle_zip: str) -> None:
     if runner.dry_run:
-        print(f"[DRY-RUN] 清理远程临时包: {remote_bundle_zip}", flush=True)
+        logger.info("CLEANUP", f"[DRY-RUN] 清理远程临时包: {remote_bundle_zip}")
         return
     code = f"from pathlib import Path\nPath({remote_bundle_zip!r}).unlink(missing_ok=True)\n"
-    runner.exec_code(code, timeout=30, capture=True, check=False)
+    runner.exec_code(code, stage="CLEANUP", timeout=30, capture=True, check=False)
 
 
 def prompt_interactive_inputs(
     runner: ColabRunner,
+    logger: RunLogger,
     *,
     drive_mount: str,
     drive_root: str,
@@ -638,7 +889,7 @@ def prompt_interactive_inputs(
 ) -> list[str]:
     """无命令行文件参数时的交互式输入（支持输入 ls 浏览云盘 PDF 并按序号选择）。"""
     cached_pdfs: list[dict[str, Any]] = []
-    print(f"📂 当前默认 Google Drive 根目录: {drive_root}", flush=True)
+    logger.info("INTERACTIVE", f"📂 当前默认 Google Drive 根目录: {drive_root}")
     print("💡 提示: 可输入文件名（如 `预代数_5_8.pdf`）、相对路径（如 `books/a.pdf`）或完整 `/content/drive/...` 路径。", flush=True)
     print("💡 多个文件请用逗号分隔；输入 `ls` 浏览云盘 PDF；输入 `q` 退出。\n", flush=True)
 
@@ -646,13 +897,15 @@ def prompt_interactive_inputs(
         try:
             raw = input("请输入待 OCR 的 PDF（或 ls / q）: ").strip()
         except (EOFError, KeyboardInterrupt):
-            print("\n已取消。", flush=True)
-            sys.exit(0)
+            logger.info("INTERACTIVE", "用户取消交互输入。")
+            return []
 
+        logger.debug("INTERACTIVE", f"用户输入: {raw!r}")
         if not raw:
             continue
         if raw.lower() in ("q", "quit", "exit"):
-            sys.exit(0)
+            logger.info("INTERACTIVE", "用户输入退出指令。")
+            return []
 
         if raw.lower() == "ls" or raw.lower().startswith("ls "):
             sub = raw[2:].strip()
@@ -663,6 +916,7 @@ def prompt_interactive_inputs(
             )
             ensure_environment_ready(
                 runner,
+                logger,
                 drive_mount=drive_mount,
                 drive_models_dir=drive_models_dir,
                 local_models_dir=local_models_dir,
@@ -671,9 +925,9 @@ def prompt_interactive_inputs(
                 force_setup=force_setup,
                 need_mineru=False,
             )
-            cached_pdfs = list_drive_pdfs(runner, target_dir)
+            cached_pdfs = list_drive_pdfs(runner, logger, target_dir)
             if not cached_pdfs:
-                print(f"⚠️ 目录 {target_dir} 下未找到 PDF 文件。", flush=True)
+                logger.warn("INTERACTIVE", f"⚠️ 目录 {target_dir} 下未找到 PDF 文件。")
                 continue
             print(f"\n📋 {target_dir} 下的 PDF 文件:", flush=True)
             for idx, item in enumerate(cached_pdfs, start=1):
@@ -690,80 +944,143 @@ def prompt_interactive_inputs(
                 if 1 <= idx <= len(cached_pdfs):
                     resolved_inputs.append(cached_pdfs[idx - 1]["path"])
                 else:
-                    print(f"⚠️ 序号超出范围: {idx}（有效范围 1-{len(cached_pdfs)}）", flush=True)
+                    logger.warn("INTERACTIVE", f"⚠️ 序号超出范围: {idx}（有效范围 1-{len(cached_pdfs)}）")
                     valid = False
                     break
             else:
                 resolved_inputs.append(tok)
         if valid and resolved_inputs:
+            logger.json_block("INFO", "INTERACTIVE", "已选择待处理文件", resolved_inputs)
             return resolved_inputs
 
 
 def run_single_job(
     runner: ColabRunner,
+    logger: RunLogger,
     job: OcrJob,
     *,
     args: argparse.Namespace,
-) -> None:
-    print("\n" + "=" * 72, flush=True)
-    print(f"📘 任务: {job.job_name}", flush=True)
-    print(f"   云盘 PDF     : {job.remote_pdf_path}", flush=True)
-    print(f"   云盘批次目录 : {job.remote_zip_dir}", flush=True)
-    print(f"   云盘合并目录 : {job.remote_merged_dir}", flush=True)
-    print(f"   本地输出目录 : {job.local_extract_dir}", flush=True)
-    print("=" * 72, flush=True)
-
-    if not args.download_only:
-        print("\n=== Step 3/4: 分批 OCR 解析 (Cell3.py) ===", flush=True)
-        # 显式传入全部环境变量，避免持久 Jupyter kernel 残留上一次任务的值
-        cell3_env = {
-            "PDF_PATH": job.remote_pdf_path,
-            "OUTPUT_DIR": job.remote_zip_dir,
-            "TOTAL_PAGES": str(args.total_pages),
-            "BATCH_SIZE": str(args.batch_size),
-            "TIER": args.tier,
-            "OCR_MODE": args.ocr_mode,
-            "MINERU_ENV_STATE_FILE": args.env_state_file,
-        }
-        runner.exec_file(CELL3_PATH, timeout=0, env_vars=cell3_env)
-    else:
-        print("⏭️ --download-only 模式：跳过 Cell3.py。", flush=True)
-
-    if args.skip_merge:
-        print("⏭️ --skip-merge 模式：跳过合并与本地下载。", flush=True)
-        return
-
-    print("\n=== Step 4/4: 合并 ZIP 并下载到本地 (Cell4.py + colab download) ===", flush=True)
-    cell4_env = {
-        "ZIP_DIR": job.remote_zip_dir,
-        "MERGED_DIR": job.remote_merged_dir,
+) -> dict[str, Any]:
+    job_t0 = time.monotonic()
+    result: dict[str, Any] = {
+        "job_name": job.job_name,
+        "remote_pdf_path": job.remote_pdf_path,
+        "remote_zip_dir": job.remote_zip_dir,
+        "remote_merged_dir": job.remote_merged_dir,
+        "local_extract_dir": str(job.local_extract_dir),
+        "status": "running",
+        "elapsed_s": 0.0,
+        "extracted_files": 0,
+        "markdown_path": None,
+        "image_count": 0,
+        "error": None,
     }
-    runner.exec_file(CELL4_PATH, timeout=0, env_vars=cell4_env)
 
-    pack_remote_merged_dir(runner, job)
+    banner = (
+        "\n" + "=" * 72 + "\n"
+        f"📘 任务: {job.job_name}\n"
+        f"   云盘 PDF     : {job.remote_pdf_path}\n"
+        f"   云盘批次目录 : {job.remote_zip_dir}\n"
+        f"   云盘合并目录 : {job.remote_merged_dir}\n"
+        f"   本地输出目录 : {job.local_extract_dir}\n"
+        + "=" * 72
+    )
+    logger.info("JOB", banner)
 
     try:
-        runner.download(job.remote_bundle_zip, job.local_bundle_zip)
-    finally:
-        cleanup_remote_bundle(runner, job.remote_bundle_zip)
+        if not args.download_only:
+            logger.info("CELL3", "\n=== Step 3/4: 分批 OCR 解析 (Cell3.py) ===")
+            # 显式传入全部环境变量，避免持久 Jupyter kernel 残留上一次任务的值
+            cell3_env = {
+                "PDF_PATH": job.remote_pdf_path,
+                "OUTPUT_DIR": job.remote_zip_dir,
+                "TOTAL_PAGES": str(args.total_pages),
+                "BATCH_SIZE": str(args.batch_size),
+                "TIER": args.tier,
+                "OCR_MODE": args.ocr_mode,
+                "MINERU_ENV_STATE_FILE": args.env_state_file,
+            }
+            runner.exec_file(CELL3_PATH, stage="CELL3", timeout=0, env_vars=cell3_env)
+        else:
+            logger.info("CELL3", "⏭️ --download-only 模式：跳过 Cell3.py。")
 
-    if args.dry_run:
-        print(f"[DRY-RUN] 解压 {job.local_bundle_zip} -> {job.local_extract_dir}", flush=True)
-        return
+        if args.skip_merge:
+            logger.info("CELL4", "⏭️ --skip-merge 模式：跳过合并与本地下载。")
+            result["status"] = "success_skip_merge"
+            result["elapsed_s"] = round(time.monotonic() - job_t0, 2)
+            return result
 
-    print(f"📂 正在解压到本地目录: {job.local_extract_dir} ...", flush=True)
-    extracted_count, md_path = safe_extract_zip(job.local_bundle_zip, job.local_extract_dir)
-    if not args.keep_zip and job.local_bundle_zip.exists():
-        job.local_bundle_zip.unlink()
+        logger.info("CELL4", "\n=== Step 4/4: 合并 ZIP 并下载到本地 (Cell4.py + colab download) ===")
+        cell4_env = {
+            "ZIP_DIR": job.remote_zip_dir,
+            "MERGED_DIR": job.remote_merged_dir,
+        }
+        runner.exec_file(CELL4_PATH, stage="CELL4", timeout=0, env_vars=cell4_env)
 
-    print(f"\n🎉 任务 `{job.job_name}` 全部完成！", flush=True)
-    print(f"   📁 本地目录: {job.local_extract_dir}（共解压 {extracted_count} 个文件）", flush=True)
-    if md_path is not None:
-        print(f"   📄 Markdown: {md_path}", flush=True)
-    images_dir = job.local_extract_dir / "images"
-    if images_dir.is_dir():
-        img_total = sum(1 for p in images_dir.rglob("*") if p.is_file())
-        print(f"   🖼️ 图片目录: {images_dir}（{img_total} 张图片）", flush=True)
+        pack_remote_merged_dir(runner, logger, job)
+
+        try:
+            runner.download(job.remote_bundle_zip, job.local_bundle_zip)
+        finally:
+            cleanup_remote_bundle(runner, logger, job.remote_bundle_zip)
+
+        if args.dry_run:
+            logger.info("EXTRACT", f"[DRY-RUN] 解压 {job.local_bundle_zip} -> {job.local_extract_dir}")
+            result["status"] = "dry_run"
+            result["elapsed_s"] = round(time.monotonic() - job_t0, 2)
+            return result
+
+        logger.info("EXTRACT", f"📂 正在解压到本地目录: {job.local_extract_dir} ...")
+        extracted_count, md_path = safe_extract_zip(job.local_bundle_zip, job.local_extract_dir, logger=logger)
+        if not args.keep_zip and job.local_bundle_zip.exists():
+            job.local_bundle_zip.unlink()
+            logger.debug("EXTRACT", f"已清理本地临时压缩包: {job.local_bundle_zip}")
+
+        img_total = 0
+        images_dir = job.local_extract_dir / "images"
+        if images_dir.is_dir():
+            img_total = sum(1 for p in images_dir.rglob("*") if p.is_file())
+
+        result["status"] = "success"
+        result["elapsed_s"] = round(time.monotonic() - job_t0, 2)
+        result["extracted_files"] = extracted_count
+        result["markdown_path"] = str(md_path) if md_path is not None else None
+        result["image_count"] = img_total
+
+        logger.info("JOB", f"\n🎉 任务 `{job.job_name}` 全部完成！(耗时 {result['elapsed_s']:.1f}s)")
+        logger.info("JOB", f"   📁 本地目录: {job.local_extract_dir}（共解压 {extracted_count} 个文件）")
+        if md_path is not None:
+            logger.info("JOB", f"   📄 Markdown: {md_path}")
+        if images_dir.is_dir():
+            logger.info("JOB", f"   🖼️ 图片目录: {images_dir}（{img_total} 张图片）")
+        return result
+    except BaseException as exc:
+        result["status"] = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+        result["elapsed_s"] = round(time.monotonic() - job_t0, 2)
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        raise
+
+
+def log_run_metadata(logger: RunLogger, args: argparse.Namespace, argv: list[str]) -> None:
+    cell_info: dict[str, dict[str, Any]] = {}
+    for p in (CELL1_PATH, CELL2_PATH, CELL3_PATH, CELL4_PATH):
+        cell_info[p.name] = {
+            "path": str(p),
+            "exists": p.exists(),
+            "size_bytes": p.stat().st_size if p.exists() else 0,
+        }
+    meta = {
+        "started_at": logger.started_dt.isoformat(timespec="seconds"),
+        "pid": os.getpid(),
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        "cwd": os.getcwd(),
+        "script": str(Path(__file__).resolve()),
+        "argv": argv,
+        "args": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+        "cell_scripts": cell_info,
+    }
+    logger.json_block("INFO", "INIT", "运行环境与启动参数", meta)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -899,6 +1216,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="跳过 Cell3，直接执行 Cell4 合并并打包下载已有结果",
     )
 
+    log_group = parser.add_argument_group("日志选项")
+    log_group.add_argument(
+        "--log-dir",
+        type=Path,
+        default=Path(os.environ.get("MINERU_LOG_DIR", str(DEFAULT_LOG_DIR))),
+        help=f"日志文件输出目录，不存在会自动创建（默认: {DEFAULT_LOG_DIR}）",
+    )
+    log_group.add_argument(
+        "--no-log",
+        action="store_true",
+        help="禁用本地日志文件写入（默认开启）",
+    )
+
     misc_group = parser.add_argument_group("辅助选项")
     misc_group.add_argument(
         "--list-drive",
@@ -925,20 +1255,47 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
+    run_t0 = time.monotonic()
+    raw_argv = list(sys.argv if argv is None else ["run_ocr.py", *argv])
     args = parse_args(argv)
+
+    stop_only = args.stop and not args.pdfs and args.list_drive is None
+    initial_tag = build_log_tag(
+        args.pdfs,
+        custom_name=args.name,
+        stop_only=stop_only,
+        list_drive=args.list_drive is not None,
+    )
+    logger = RunLogger(
+        log_dir=args.log_dir,
+        session=args.session,
+        tag=initial_tag,
+        dry_run=args.dry_run,
+        enabled=not args.no_log,
+    )
+    if logger.log_path is not None:
+        logger.info("LOG", f"📝 日志文件: {logger.log_path}")
+    log_run_metadata(logger, args, raw_argv)
+
     runner = ColabRunner(
         colab_bin=args.colab_bin,
         session=args.session,
         gpu=args.gpu,
+        logger=logger,
         high_mem=args.high_mem,
         dry_run=args.dry_run,
     )
+
+    job_summaries: list[dict[str, Any]] = []
+    exit_code = 0
+    final_status = "success"
+    final_error: str | None = None
 
     try:
         runner.verify_cli_available()
 
         # 单独传 --stop 且未传 PDF 和 --list-drive：直接关闭会话
-        if args.stop and not args.pdfs and args.list_drive is None:
+        if stop_only:
             runner.stop_session()
             return 0
 
@@ -951,6 +1308,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             ensure_environment_ready(
                 runner,
+                logger,
                 drive_mount=args.drive_mount,
                 drive_models_dir=args.drive_models_dir,
                 local_models_dir=args.local_models_dir,
@@ -959,13 +1317,13 @@ def main(argv: list[str] | None = None) -> int:
                 force_setup=args.force_setup,
                 need_mineru=False,
             )
-            pdfs = list_drive_pdfs(runner, target_dir)
+            pdfs = list_drive_pdfs(runner, logger, target_dir)
             if not pdfs:
-                print(f"⚠️ 目录 {target_dir} 下未找到 PDF 文件。", flush=True)
+                logger.warn("LIST_DRIVE", f"⚠️ 目录 {target_dir} 下未找到 PDF 文件。")
             else:
-                print(f"\n📋 {target_dir} 下的 PDF 文件 ({len(pdfs)} 个):", flush=True)
+                logger.info("LIST_DRIVE", f"\n📋 {target_dir} 下的 PDF 文件 ({len(pdfs)} 个):")
                 for idx, item in enumerate(pdfs, start=1):
-                    print(f"  [{idx}] {item['rel']} ({format_bytes(item['size'])})", flush=True)
+                    logger.info("LIST_DRIVE", f"  [{idx}] {item['rel']} ({format_bytes(item['size'])})")
             if args.stop:
                 runner.stop_session()
             return 0
@@ -974,6 +1332,7 @@ def main(argv: list[str] | None = None) -> int:
         if not raw_inputs:
             raw_inputs = prompt_interactive_inputs(
                 runner,
+                logger,
                 drive_mount=args.drive_mount,
                 drive_root=args.drive_root,
                 drive_models_dir=args.drive_models_dir,
@@ -982,6 +1341,13 @@ def main(argv: list[str] | None = None) -> int:
                 disable_cudnn=not args.no_disable_cudnn,
                 force_setup=args.force_setup,
             )
+            if not raw_inputs:
+                final_status = "cancelled"
+                return 0
+            new_tag = build_log_tag(raw_inputs, custom_name=args.name)
+            logger.rename_tag(new_tag)
+            if logger.log_path is not None:
+                logger.info("LOG", f"📝 日志文件已更新: {logger.log_path}")
 
         jobs = build_jobs(
             raw_inputs=raw_inputs,
@@ -991,11 +1357,18 @@ def main(argv: list[str] | None = None) -> int:
             local_out_root=args.local_out,
             custom_name=args.name,
         )
+        logger.json_block(
+            "INFO",
+            "JOB",
+            f"已生成 {len(jobs)} 个任务计划",
+            [{k: str(v) if isinstance(v, Path) else v for k, v in asdict(j).items()} for j in jobs],
+        )
 
         need_mineru = not args.download_only
         try:
             ensure_environment_ready(
                 runner,
+                logger,
                 drive_mount=args.drive_mount,
                 drive_models_dir=args.drive_models_dir,
                 local_models_dir=args.local_models_dir,
@@ -1006,30 +1379,62 @@ def main(argv: list[str] | None = None) -> int:
             )
 
             if not args.download_only:
-                verify_remote_pdfs(runner, jobs)
+                verify_remote_pdfs(runner, logger, jobs)
 
             for idx, job in enumerate(jobs, start=1):
                 if len(jobs) > 1:
-                    print(f"\n📚 正在处理第 {idx}/{len(jobs)} 个文件...", flush=True)
-                run_single_job(runner, job, args=args)
+                    logger.info("JOB", f"\n📚 正在处理第 {idx}/{len(jobs)} 个文件...")
+                job_res = run_single_job(runner, logger, job, args=args)
+                job_summaries.append(job_res)
         finally:
             if args.stop and (runner.session_active or args.dry_run):
                 runner.stop_session()
 
         if not args.stop:
-            print(
+            logger.info(
+                "SESSION",
                 f"\n💡 会话 `{args.session}` 保持运行以便复用；如需释放 GPU 请执行:\n"
                 f"   python3 {Path(__file__).name} -s {args.session} --stop",
-                flush=True,
             )
         return 0
 
     except PipelineError as exc:
-        print(f"\n❌ {exc}", file=sys.stderr, flush=True)
+        exit_code = 1
+        final_status = "failed"
+        final_error = str(exc)
+        logger.exception("ERROR", exc)
+        logger.error("ERROR", f"\n❌ {exc}")
         return 1
-    except KeyboardInterrupt:
-        print("\n⚠️ 检测到用户中断（已完成的批次 ZIP 已安全保存在 Google Drive，下次运行可自动断点续传）。", file=sys.stderr, flush=True)
+    except KeyboardInterrupt as exc:
+        exit_code = 130
+        final_status = "interrupted"
+        final_error = "KeyboardInterrupt"
+        logger.exception("INTERRUPT", exc)
+        logger.error(
+            "INTERRUPT",
+            "\n⚠️ 检测到用户中断（已完成的批次 ZIP 已安全保存在 Google Drive，下次运行可自动断点续传）。",
+        )
         return 130
+    except Exception as exc:
+        exit_code = 1
+        final_status = "failed"
+        final_error = f"{type(exc).__name__}: {exc}"
+        logger.exception("UNHANDLED", exc)
+        logger.error("UNHANDLED", f"\n❌ 未预期的运行异常 ({type(exc).__name__}): {exc}")
+        return 1
+    finally:
+        summary = {
+            "status": final_status,
+            "exit_code": exit_code,
+            "total_elapsed_s": round(time.monotonic() - run_t0, 2),
+            "log_file": str(logger.log_path) if logger.log_path is not None else None,
+            "jobs": job_summaries,
+            "error": final_error,
+        }
+        logger.json_block("INFO", "SUMMARY", "本次运行汇总", summary)
+        if logger.log_path is not None:
+            print(f"📝 完整日志已保存: {logger.log_path}", flush=True)
+        logger.close()
 
 
 if __name__ == "__main__":

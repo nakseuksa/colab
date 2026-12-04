@@ -142,7 +142,9 @@ def run_batch(
         "--pages",
         page_range,
     ]
+    print(f"💻 [Cell3] 执行命令: {' '.join(cmd)}", flush=True)
 
+    batch_t0 = time.monotonic()
     last_output_time = [time.time()]
     stop_heartbeat = threading.Event()
 
@@ -150,7 +152,10 @@ def run_batch(
         while not stop_heartbeat.wait(timeout=max(5.0, HEARTBEAT_SECONDS / 2)):
             idle = time.time() - last_output_time[0]
             if idle >= HEARTBEAT_SECONDS:
-                print(f"💓 [心跳] 正在解析第 {page_range} 页（已运行且等待输出 {idle:.0f}s）...", flush=True)
+                print(
+                    f"💓 [心跳] 正在解析第 {page_range} 页（累计耗时 {time.monotonic() - batch_t0:.0f}s，静默 {idle:.0f}s）...",
+                    flush=True,
+                )
                 last_output_time[0] = time.time()
 
     hb_thread = threading.Thread(target=_heartbeat, daemon=True)
@@ -174,21 +179,30 @@ def run_batch(
         stop_heartbeat.set()
         hb_thread.join(timeout=2.0)
 
+    parse_elapsed = time.monotonic() - batch_t0
     if process.returncode != 0:
         tmp_local_zip.unlink(missing_ok=True)
-        raise RuntimeError(f"❌ 第 {page_range} 页解析失败（返回码 {process.returncode}）")
+        raise RuntimeError(f"❌ 第 {page_range} 页解析失败（返回码 {process.returncode}，耗时 {parse_elapsed:.1f}s）")
 
     if not is_valid_zip(tmp_local_zip):
         tmp_local_zip.unlink(missing_ok=True)
         raise RuntimeError(f"❌ 第 {page_range} 页生成的 ZIP 缺失或损坏: {tmp_local_zip}")
 
+    zip_size_mb = tmp_local_zip.stat().st_size / (1024 * 1024)
+    upload_t0 = time.monotonic()
     drive_tmp = zip_out_path.with_suffix(".zip.uploading")
     shutil.copy2(tmp_local_zip, drive_tmp)
     drive_tmp.replace(zip_out_path)
     tmp_local_zip.unlink(missing_ok=True)
+    print(
+        f"⏱️ [Cell3] 第 {page_range} 页完成: 解析 {parse_elapsed:.1f}s | "
+        f"写入云盘 {time.monotonic() - upload_t0:.1f}s | ZIP 大小 {zip_size_mb:.2f} MB",
+        flush=True,
+    )
 
 
 def main() -> None:
+    t0 = time.monotonic()
     if not os.path.exists(PDF_PATH):
         raise FileNotFoundError(f"❌ 找不到 PDF 文件: {PDF_PATH}")
     if BATCH_SIZE <= 0:
@@ -199,26 +213,40 @@ def main() -> None:
     sub_env = load_mineru_subprocess_env()
 
     print(
+        f"🔧 [Cell3] 子进程环境: MINERU_HOME={sub_env.get('MINERU_HOME', '<unset>')} | "
+        f"MINERU_MODEL_SOURCE={sub_env.get('MINERU_MODEL_SOURCE', '<unset>')} | "
+        f"PYTHONPATH={sub_env.get('PYTHONPATH', '<unset>')}",
+        flush=True,
+    )
+    print(
         f"📄 开始分批解析: {PDF_PATH} | 总页数={total_pages} | 每批={BATCH_SIZE} | "
         f"tier={TIER} | ocr={OCR_MODE} -> {OUTPUT_DIR}",
         flush=True,
     )
 
+    skipped_batches = 0
+    executed_batches = 0
     for start_page in range(1, total_pages + 1, BATCH_SIZE):
         end_page = min(start_page + BATCH_SIZE - 1, total_pages)
         page_range = f"{start_page}-{end_page}"
 
         existing = find_existing_valid_batch(OUTPUT_DIR, start_page, end_page, total_pages)
         if existing is not None:
+            skipped_batches += 1
             print(f"✅ 第 {page_range} 页已存在且校验完整，跳过: {existing.name}", flush=True)
             continue
 
         zip_out_path = OUTPUT_DIR / format_batch_filename(start_page, end_page, total_pages)
         print(f"\n🚀 正在解析第 {page_range} 页 -> {zip_out_path.name} ...", flush=True)
         run_batch(PDF_PATH, zip_out_path, page_range, TIER, OCR_MODE, sub_env)
+        executed_batches += 1
         print(f"\n🎉 第 {page_range} 页导出完成 -> {zip_out_path}", flush=True)
 
-    print("\n✅ 所有批次解析完成！", flush=True)
+    print(
+        f"\n✅ 所有批次解析完成！(新解析 {executed_batches} 批，跳过 {skipped_batches} 批，"
+        f"总耗时 {time.monotonic() - t0:.1f}s)",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

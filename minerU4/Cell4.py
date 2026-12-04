@@ -8,6 +8,7 @@
 
 import os
 import re
+import time
 import zipfile
 from pathlib import Path
 
@@ -61,6 +62,8 @@ def safe_extract_image(zf: zipfile.ZipFile, member: str, merged_dir: Path) -> Pa
 
 
 def merge_zips(zip_dir: Path = ZIP_DIR, merged_dir: Path = MERGED_DIR) -> Path:
+    t0 = time.monotonic()
+    print(f"🔎 [Cell4] ZIP_DIR={zip_dir} | MERGED_DIR={merged_dir}", flush=True)
     if not zip_dir.exists():
         raise FileNotFoundError(f"❌ 找不到 ZIP 目录: {zip_dir}")
 
@@ -70,6 +73,11 @@ def merge_zips(zip_dir: Path = ZIP_DIR, merged_dir: Path = MERGED_DIR) -> Path:
     sorted_batches = sort_batch_zips(zip_dir)
     if not sorted_batches:
         raise RuntimeError(f"❌ 在 {zip_dir} 中未找到任何 pages_<start>_<end>.zip 文件")
+    print(
+        f"📋 [Cell4] 发现 {len(sorted_batches)} 个批次 ZIP: "
+        f"{', '.join(f'{s}-{e}({p.name})' for p, s, e in sorted_batches)}",
+        flush=True,
+    )
 
     all_markdown_parts: list[str] = []
     prev_end: int | None = None
@@ -100,8 +108,12 @@ def merge_zips(zip_dir: Path = ZIP_DIR, merged_dir: Path = MERGED_DIR) -> Path:
     final_md_path = merged_dir / "full_book.md"
     final_md_path.write_text("\n\n".join(all_markdown_parts) + "\n", encoding="utf-8")
 
-    print("\n✅ 全书合并完成！", flush=True)
-    print(f"📄 完整 Markdown 路径: {final_md_path} ({len(sorted_batches)} 批次)", flush=True)
+    print(f"\n✅ 全书合并完成！(耗时 {time.monotonic() - t0:.1f}s)", flush=True)
+    print(
+        f"📄 完整 Markdown 路径: {final_md_path} "
+        f"({len(sorted_batches)} 批次, {final_md_path.stat().st_size} bytes)",
+        flush=True,
+    )
     print(f"🖼️ 完整图片目录路径: {merged_images_dir} (共 {extracted_images} 张图片)", flush=True)
     return final_md_path
 
