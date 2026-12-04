@@ -59,9 +59,11 @@ python3 run_ocr.py --stop
 - 默认复用会话 `-s mineru`：若探测到 Drive、MinerU 与本地模型已就绪，会自动跳过 `Cell1.py` / `Cell2.py`。
 - 任务完成后默认保持会话方便连续处理后续文件；传入 `--stop` 可自动释放 GPU。
 - 新建会话抢不到 GPU 时：
-  - 默认自动重试 **3 次**，每次间隔 **10 秒**（可通过 `--gpu-retries` / `--gpu-retry-delay` 调整）。
+  - 默认自动重试 **3 次**，每次间隔 **10 秒**（可通过 `--gpu-retries` / `--gpu-retry-delay` 调整）；抢卡失败的堆栈仅写入日志，不在控制台刷屏。
   - 认证失败会立即中止；GPU 名称无效会跳过剩余重试。
   - 多次重试仍失败时，若配置了 `--gpu-fallback` 会按顺序自动切换；未配置或全部备选耗尽时，会展示 Colab CLI 支持的 GPU 列表（`T4`、`L4`、`A100`、`H100`、`G4` 及 `none`）并询问是否更换 GPU、输入 `r` 续试当前 GPU 或退出。
+- `colab exec` WebSocket 断连自愈：
+  - 若远程执行期间遇到 `google-colab-cli` 的 `RuntimeError: Connection was lost.` 且子进程挂起超过 5 秒，脚本会自动终止僵死进程并默认重连重试最多 **3 次**（可通过 `--exec-retries` / `--exec-retry-delay` 调整）。
 
 ### 2. 云盘断点续传与本地输出
 - 云盘中间文件默认按任务名隔离存放在：
@@ -86,6 +88,8 @@ python3 run_ocr.py --stop
 | `--gpu-retries` | `COLAB_GPU_RETRIES` | `3` | 单 GPU 最大抢卡尝试次数 |
 | `--gpu-retry-delay` | `COLAB_GPU_RETRY_DELAY` | `10` | 两次抢卡尝试间隔秒数 |
 | `--gpu-fallback` | `COLAB_GPU_FALLBACK` | 空 | 自动备选 GPU 列表（逗号分隔，如 `T4,A100`） |
+| `--exec-retries` | `COLAB_EXEC_RETRIES` | `3` | `colab exec` 遇 WebSocket 断连时的最大尝试次数 |
+| `--exec-retry-delay` | `COLAB_EXEC_RETRY_DELAY` | `5` | WebSocket 断连重连前等待秒数 |
 | `-o, --local-out` | — | `./ocr_outputs` | 本地解压输出根目录 |
 | `--drive-root` | `DRIVE_ROOT` | `/content/drive/MyDrive` | 相对文件名补全用的云盘根目录 |
 | `--drive-work-root` | `DRIVE_WORK_ROOT` | `/content/drive/MyDrive/mineru_ocr_jobs` | 云盘中间批次与合并目录根路径 |

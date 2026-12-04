@@ -42,6 +42,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import zipfile
@@ -59,7 +60,12 @@ DEFAULT_SESSION = "mineru"
 DEFAULT_GPU = "L4"
 DEFAULT_GPU_RETRIES = 3
 DEFAULT_GPU_RETRY_DELAY = 10.0
+DEFAULT_EXEC_RETRIES = 3
+DEFAULT_EXEC_RETRY_DELAY = 5.0
+DEFAULT_HANG_GRACE_SECONDS = 5.0
 DEFAULT_DRIVE_MOUNT = "/content/drive"
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive"
 DEFAULT_DRIVE_WORK_ROOT = "/content/drive/MyDrive/mineru_ocr_jobs"
 DEFAULT_DRIVE_MODELS_DIR = "/content/drive/MyDrive/mineru_home/models"
@@ -178,6 +184,7 @@ class RunLogger:
         self.ts_prefix = self.started_dt.strftime("%Y%m%d_%H%M%S")
         self.log_path: Path | None = None
         self._fp: TextIO | None = None
+        self._lock = threading.Lock()
 
         if self.enabled:
             self.log_dir.mkdir(parents=True, exist_ok=True)
@@ -230,27 +237,29 @@ class RunLogger:
         old_path = self.log_path
         new_path = self._allocate_path(new_token)
         self.debug("LOG", f"重命名日志文件: {old_path.name} -> {new_path.name}")
-        if self._fp is not None:
-            self._fp.flush()
-            self._fp.close()
-            self._fp = None
-        try:
-            old_path.rename(new_path)
-            self.tag_token = new_token
-            self.log_path = new_path
-        except OSError:
-            self.log_path = old_path
-        self._open_file(self.log_path)
-        self._update_latest_symlink()
+        with self._lock:
+            if self._fp is not None:
+                self._fp.flush()
+                self._fp.close()
+                self._fp = None
+            try:
+                old_path.rename(new_path)
+                self.tag_token = new_token
+                self.log_path = new_path
+            except OSError:
+                self.log_path = old_path
+            self._open_file(self.log_path)
+            self._update_latest_symlink()
 
     def _now_str(self) -> str:
         now = datetime.datetime.now()
         return now.strftime("%Y-%m-%d %H:%M:%S.") + f"{now.microsecond // 1000:03d}"
 
     def _write_raw(self, text: str) -> None:
-        if self._fp is not None:
-            self._fp.write(text)
-            self._fp.flush()
+        with self._lock:
+            if self._fp is not None:
+                self._fp.write(text)
+                self._fp.flush()
 
     def log(
         self,
@@ -296,10 +305,11 @@ class RunLogger:
         self.log("ERROR", stage, f"异常 {type(exc).__name__}: {exc}\n{tb.rstrip()}", console=False)
 
     def close(self) -> None:
-        if self._fp is not None:
-            self._fp.flush()
-            self._fp.close()
-            self._fp = None
+        with self._lock:
+            if self._fp is not None:
+                self._fp.flush()
+                self._fp.close()
+                self._fp = None
 
 
 def resolve_drive_pdf_path(raw_input: str, drive_mount: str, drive_root: str) -> str:
@@ -424,7 +434,7 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path, logger: RunLogger | None = 
 
 
 class ColabRunner:
-    """封装 google-colab-cli (colab) 的调用、流式日志、耗时统计、抢卡重试与远程探测。"""
+    """封装 google-colab-cli (colab) 的调用、流式日志、耗时统计、抢卡重试、断连自愈与远程探测。"""
 
     def __init__(
         self,
@@ -436,6 +446,9 @@ class ColabRunner:
         gpu_retries: int = DEFAULT_GPU_RETRIES,
         gpu_retry_delay: float = DEFAULT_GPU_RETRY_DELAY,
         gpu_fallback: list[str] | None = None,
+        exec_retries: int = DEFAULT_EXEC_RETRIES,
+        exec_retry_delay: float = DEFAULT_EXEC_RETRY_DELAY,
+        hang_grace_seconds: float = DEFAULT_HANG_GRACE_SECONDS,
         dry_run: bool = False,
     ) -> None:
         self.colab_bin = colab_bin
@@ -447,9 +460,13 @@ class ColabRunner:
         self.gpu_retries = max(1, gpu_retries)
         self.gpu_retry_delay = max(0.0, gpu_retry_delay)
         self.gpu_fallback = [g.strip() for g in (gpu_fallback or []) if g.strip()]
+        self.exec_retries = max(1, exec_retries)
+        self.exec_retry_delay = max(0.0, exec_retry_delay)
+        self.hang_grace_seconds = max(0.5, hang_grace_seconds)
         self.dry_run = dry_run
         self.session_active = False
         self.gpu_attempts: list[dict[str, Any]] = []
+        self.exec_disconnect_retries: list[dict[str, Any]] = []
 
     def verify_cli_available(self) -> None:
         if self.dry_run:
@@ -469,6 +486,34 @@ class ColabRunner:
             )
         self.logger.debug("CLI", f"解析到 colab 命令: {resolved}")
 
+    @staticmethod
+    def _is_connection_lost_line(line: str) -> bool:
+        clean = ANSI_ESCAPE_RE.sub("", line)
+        return "RuntimeError: Connection was lost." in clean
+
+    @classmethod
+    def _is_connection_lost_output(cls, text: str) -> bool:
+        clean = ANSI_ESCAPE_RE.sub("", text)
+        return "RuntimeError: Connection was lost." in clean or (
+            "Connection was lost." in clean and "colab_cli" in clean
+        )
+
+    @staticmethod
+    def _terminate_process(proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
     def _run_stream(
         self,
         args: list[str],
@@ -477,6 +522,7 @@ class ColabRunner:
         stdin_text: str | None = None,
         capture: bool = False,
         check: bool = True,
+        hang_watchdog: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [self.colab_bin, *args]
         cmd_str = format_cmd(cmd)
@@ -488,13 +534,14 @@ class ColabRunner:
 
         self.logger.debug(
             stage,
-            f"CMD_START capture={capture} stdin_chars={len(stdin_text) if stdin_text else 0} cmd={cmd_str}",
+            f"CMD_START capture={capture} watchdog={hang_watchdog} "
+            f"stdin_chars={len(stdin_text) if stdin_text else 0} cmd={cmd_str}",
         )
         if stdin_text is not None:
             self.logger.debug(stage, f"CMD_STDIN:\n{stdin_text.rstrip()}")
 
         t0 = time.monotonic()
-        if capture:
+        if capture and not hang_watchdog:
             proc = subprocess.run(
                 cmd,
                 input=stdin_text,
@@ -509,7 +556,7 @@ class ColabRunner:
             if proc.stderr:
                 self.logger.debug(stage, f"CMD_STDERR:\n{proc.stderr.rstrip()}")
             if check and proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "").strip()
+                detail = self._extract_concise_error(f"{proc.stdout}\n{proc.stderr}")
                 raise PipelineError(f"命令执行失败 (exit={proc.returncode}): {cmd_str}\n{detail}")
             return proc
 
@@ -523,26 +570,123 @@ class ColabRunner:
         )
         assert proc_stream.stdout is not None
         if stdin_text is not None and proc_stream.stdin is not None:
-            proc_stream.stdin.write(stdin_text)
-            proc_stream.stdin.close()
+            try:
+                proc_stream.stdin.write(stdin_text)
+            except BrokenPipeError:
+                pass
+            finally:
+                try:
+                    proc_stream.stdin.close()
+                except OSError:
+                    pass
 
         lines: list[str] = []
-        for line in proc_stream.stdout:
-            lines.append(line)
-            # 所有远程输出（包含 marker JSON）均完整写入日志文件，便于 AI 排障
-            self.logger.remote_line(stage, line)
-            if not line.startswith((PROBE_MARKER, CHECK_PDF_MARKER, LIST_PDF_MARKER, BUNDLE_MARKER)):
-                print(line, end="", flush=True)
-        returncode = proc_stream.wait()
+        hang_timer: threading.Timer | None = None
+        killed_due_to_hang = False
+
+        def _kill_if_hung() -> None:
+            nonlocal killed_due_to_hang
+            if proc_stream.poll() is None:
+                killed_due_to_hang = True
+                self.logger.warn(
+                    stage,
+                    f"⚠️ 检测到 colab 子进程在 Connection was lost 后超过 {self.hang_grace_seconds:g}s "
+                    "仍未退出（疑似内部线程挂起），自动终止残留进程...",
+                )
+                self._terminate_process(proc_stream)
+
+        try:
+            for line in proc_stream.stdout:
+                lines.append(line)
+                # 所有远程输出（包含 marker JSON）均完整写入日志文件，便于 AI 排障
+                if not capture:
+                    self.logger.remote_line(stage, line)
+                    if not line.startswith((PROBE_MARKER, CHECK_PDF_MARKER, LIST_PDF_MARKER, BUNDLE_MARKER)):
+                        print(line, end="", flush=True)
+                if hang_watchdog and hang_timer is None and self._is_connection_lost_line(line):
+                    hang_timer = threading.Timer(self.hang_grace_seconds, _kill_if_hung)
+                    hang_timer.daemon = True
+                    hang_timer.start()
+            returncode = proc_stream.wait()
+        finally:
+            if hang_timer is not None:
+                hang_timer.cancel()
+            if proc_stream.poll() is None:
+                self._terminate_process(proc_stream)
+
         elapsed = time.monotonic() - t0
         combined = "".join(lines)
+        if capture and combined:
+            self.logger.debug(stage, f"CMD_OUTPUT:\n{combined.rstrip()}")
         self.logger.debug(
             stage,
-            f"CMD_END rc={returncode} elapsed={elapsed:.2f}s output_lines={len(lines)} cmd={cmd_str}",
+            f"CMD_END rc={returncode} elapsed={elapsed:.2f}s output_lines={len(lines)} "
+            f"killed_due_to_hang={killed_due_to_hang} cmd={cmd_str}",
         )
         if check and returncode != 0:
-            raise PipelineError(f"命令执行失败 (exit={returncode}, 耗时 {elapsed:.1f}s): {cmd_str}")
+            detail = self._extract_concise_error(combined)
+            raise PipelineError(f"命令执行失败 (exit={returncode}, 耗时 {elapsed:.1f}s): {cmd_str}\n{detail}")
         return subprocess.CompletedProcess(cmd, returncode, combined, "")
+
+    def _run_exec_with_retry(
+        self,
+        args: list[str],
+        *,
+        stage: str,
+        stdin_text: str | None = None,
+        capture: bool = False,
+        check: bool = True,
+        retry_on_disconnect: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        """执行 `colab exec`，带断连挂起看门狗与 WebSocket 瞬断自动重连重试。"""
+        max_attempts = self.exec_retries if (retry_on_disconnect and not self.dry_run) else 1
+        last_res: subprocess.CompletedProcess[str] | None = None
+
+        for attempt in range(1, max_attempts + 1):
+            t0 = time.monotonic()
+            res = self._run_stream(
+                args,
+                stage=stage,
+                stdin_text=stdin_text,
+                capture=capture,
+                check=False,
+                hang_watchdog=True,
+            )
+            last_res = res
+            if res.returncode == 0:
+                if attempt > 1:
+                    self.logger.info(stage, f"✅ WebSocket 重连后执行成功（第 {attempt}/{max_attempts} 次尝试）。")
+                return res
+
+            combined = f"{res.stdout}\n{res.stderr}"
+            if retry_on_disconnect and self._is_connection_lost_output(combined):
+                self.exec_disconnect_retries.append(
+                    {
+                        "stage": stage,
+                        "attempt": attempt,
+                        "max_attempts": max_attempts,
+                        "returncode": res.returncode,
+                        "elapsed_s": round(time.monotonic() - t0, 2),
+                    }
+                )
+                if attempt < max_attempts:
+                    self.logger.warn(
+                        stage,
+                        f"⚠️ 检测到 Colab WebSocket 瞬时断连 (第 {attempt}/{max_attempts} 次)，"
+                        f"{self.exec_retry_delay:g}s 后自动重连重试...",
+                    )
+                    if self.exec_retry_delay > 0:
+                        time.sleep(self.exec_retry_delay)
+                    continue
+            break
+
+        assert last_res is not None
+        if check and last_res.returncode != 0:
+            detail = self._extract_concise_error(f"{last_res.stdout}\n{last_res.stderr}")
+            raise PipelineError(
+                f"远程执行失败 [{stage}] (exit={last_res.returncode}): {format_cmd([self.colab_bin, *args])}\n{detail}"
+            )
+        return last_res
 
     def exec_code(
         self,
@@ -553,11 +697,19 @@ class ColabRunner:
         env_vars: dict[str, str] | None = None,
         capture: bool = True,
         check: bool = True,
+        retry_on_disconnect: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         args = ["exec", "-s", self.session, "--timeout", str(timeout)]
         for k, v in (env_vars or {}).items():
             args.extend(["--env", f"{k}={v}"])
-        return self._run_stream(args, stage=stage, stdin_text=code, capture=capture, check=check)
+        return self._run_exec_with_retry(
+            args,
+            stage=stage,
+            stdin_text=code,
+            capture=capture,
+            check=check,
+            retry_on_disconnect=retry_on_disconnect,
+        )
 
     def exec_file(
         self,
@@ -566,6 +718,7 @@ class ColabRunner:
         stage: str,
         timeout: int = 0,
         env_vars: dict[str, str] | None = None,
+        retry_on_disconnect: bool = True,
     ) -> None:
         if not script_path.exists():
             raise PipelineError(f"找不到 Pipeline 脚本: {script_path}")
@@ -575,7 +728,13 @@ class ColabRunner:
         for k, v in (env_vars or {}).items():
             args.extend(["--env", f"{k}={v}"])
         args.extend(["-f", str(script_path)])
-        self._run_stream(args, stage=stage, capture=False, check=True)
+        self._run_exec_with_retry(
+            args,
+            stage=stage,
+            capture=False,
+            check=True,
+            retry_on_disconnect=retry_on_disconnect,
+        )
 
     def _discover_supported_gpus(self) -> list[tuple[str, str]]:
         """结合内置官方列表与 `colab new --help` 动态探测支持的 GPU 类型。"""
@@ -610,16 +769,27 @@ class ColabRunner:
 
     @staticmethod
     def _extract_concise_error(text: str) -> str:
-        """从 colab 输出中提取精简错误原因，过滤 Python Traceback 栈帧以免刷屏控制台。"""
-        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        """从 colab 输出中提取精简错误原因，过滤标准/Rich 方框 Traceback 栈帧以免刷屏控制台。"""
+        clean = ANSI_ESCAPE_RE.sub("", text)
+        lines = [line.strip() for line in clean.splitlines() if line.strip()]
         if not lines:
             return "(无错误输出)"
+
+        # google-colab-cli 使用 Typer/Rich 方框 Traceback，实质异常紧跟在最后一个 `╰...╯` 边框之后
+        rich_end_idx = -1
+        for idx, line in enumerate(lines):
+            if line.startswith("╰") and line.endswith("╯"):
+                rich_end_idx = idx
+        if rich_end_idx != -1 and rich_end_idx + 1 < len(lines):
+            tail = " ".join(lines[rich_end_idx + 1 :])
+            return re.sub(r"\s+", " ", tail).strip()
+
         filtered = [
             line
             for line in lines
-            if not line.startswith("Traceback (most recent call last):")
+            if not line.startswith(("Traceback (most recent call last):", "╭", "│", "╰"))
             and not re.match(r'^File ".*", line \d+', line)
-            and not (set(line) <= {"^", "~", "-"})
+            and not (set(line) <= {"^", "~", "-", "─"})
         ]
         return filtered[-1] if filtered else lines[-1]
 
@@ -806,6 +976,10 @@ class ColabRunner:
             args.append(drive_mount)
         self.logger.info("DRIVE", f"💾 正在挂载 Google Drive -> {drive_mount} ...")
         self._run_stream(args, stage="DRIVE_MOUNT", capture=False, check=True)
+        if not self.dry_run:
+            # 挂载后短暂等待 2s，避免立即发起新 WebSocket exec 时遇到瞬时断连
+            self.logger.debug("DRIVE", "Drive 挂载完成，等待 2s 让远程隧道稳定...")
+            time.sleep(2.0)
 
     def download(self, remote_path: str, local_path: Path) -> None:
         if not self.dry_run:
@@ -1356,6 +1530,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="可选的自动备选 GPU 顺序（逗号分隔，如 `T4,A100`）；未指定或全部用尽后会展示支持列表并询问是否更换",
     )
     session_group.add_argument(
+        "--exec-retries",
+        type=int,
+        default=int(os.environ.get("COLAB_EXEC_RETRIES", str(DEFAULT_EXEC_RETRIES))),
+        help=f"colab exec 遇到 WebSocket 瞬时断连时的最大尝试次数（默认: {DEFAULT_EXEC_RETRIES}）",
+    )
+    session_group.add_argument(
+        "--exec-retry-delay",
+        type=float,
+        default=float(os.environ.get("COLAB_EXEC_RETRY_DELAY", str(DEFAULT_EXEC_RETRY_DELAY))),
+        help=f"WebSocket 断连后自动重连重试前的等待秒数（默认: {DEFAULT_EXEC_RETRY_DELAY:g}）",
+    )
+    session_group.add_argument(
         "--high-mem",
         action="store_true",
         help="新建会话时申请大内存运行时",
@@ -1498,6 +1684,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--gpu-retries 必须为正整数")
     if args.gpu_retry_delay < 0:
         parser.error("--gpu-retry-delay 不能为负数")
+    if args.exec_retries <= 0:
+        parser.error("--exec-retries 必须为正整数")
+    if args.exec_retry_delay < 0:
+        parser.error("--exec-retry-delay 不能为负数")
     if args.batch_size <= 0:
         parser.error("--batch-size 必须为正整数")
     if args.total_pages < 0:
@@ -1540,6 +1730,8 @@ def main(argv: list[str] | None = None) -> int:
         gpu_retries=args.gpu_retries,
         gpu_retry_delay=args.gpu_retry_delay,
         gpu_fallback=gpu_fallback_list,
+        exec_retries=args.exec_retries,
+        exec_retry_delay=args.exec_retry_delay,
         dry_run=args.dry_run,
     )
 
@@ -1687,6 +1879,7 @@ def main(argv: list[str] | None = None) -> int:
             "requested_gpu": runner.requested_gpu,
             "active_gpu": runner.gpu,
             "gpu_attempts": runner.gpu_attempts,
+            "exec_disconnect_retries": runner.exec_disconnect_retries,
             "log_file": str(logger.log_path) if logger.log_path is not None else None,
             "jobs": job_summaries,
             "error": final_error,
