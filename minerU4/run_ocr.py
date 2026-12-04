@@ -66,6 +66,10 @@ DEFAULT_HANG_GRACE_SECONDS = 5.0
 DEFAULT_DRIVE_MOUNT = "/content/drive"
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+IPYTHON_TRACEBACK_RE = re.compile(
+    r"-{20,}\s*([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Exit|Interrupt|Warning)?)\s+Traceback \(most recent call last\)"
+)
+
 DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive"
 DEFAULT_DRIVE_WORK_ROOT = "/content/drive/MyDrive/mineru_ocr_jobs"
 DEFAULT_DRIVE_MODELS_DIR = "/content/drive/MyDrive/mineru_home/models"
@@ -84,6 +88,7 @@ COLAB_SUPPORTED_GPUS: list[tuple[str, str]] = [
 ]
 
 PROBE_MARKER = "__MINERU_PROBE__:"
+DRIVE_CHECK_MARKER = "__MINERU_DRIVE_CHECK__:"
 CHECK_PDF_MARKER = "__MINERU_PDF_CHECK__:"
 LIST_PDF_MARKER = "__MINERU_PDF_LIST__:"
 BUNDLE_MARKER = "__MINERU_BUNDLE__:"
@@ -486,6 +491,23 @@ class ColabRunner:
             )
         self.logger.debug("CLI", f"解析到 colab 命令: {resolved}")
 
+    @classmethod
+    def _detect_ipython_exception(cls, text: str) -> str | None:
+        """检测 google-colab-cli 远程 IPython 单元格未捕获异常（即使 CLI 进程错误返回 rc=0）。"""
+        clean = ANSI_ESCAPE_RE.sub("", text)
+        matches = list(IPYTHON_TRACEBACK_RE.finditer(clean))
+        if not matches:
+            return None
+        last_match = matches[-1]
+        exc_name = last_match.group(1)
+        tail_text = clean[last_match.start() :]
+        tail_lines = [line.strip() for line in tail_text.splitlines() if line.strip()]
+        prefix = f"{exc_name}:"
+        for line in reversed(tail_lines):
+            if line.startswith(prefix):
+                return line
+        return f"{exc_name}: {cls._extract_concise_error(tail_text)}"
+
     @staticmethod
     def _is_connection_lost_line(line: str) -> bool:
         clean = ANSI_ESCAPE_RE.sub("", line)
@@ -601,7 +623,7 @@ class ColabRunner:
                 # 所有远程输出（包含 marker JSON）均完整写入日志文件，便于 AI 排障
                 if not capture:
                     self.logger.remote_line(stage, line)
-                    if not line.startswith((PROBE_MARKER, CHECK_PDF_MARKER, LIST_PDF_MARKER, BUNDLE_MARKER)):
+                    if not line.startswith((PROBE_MARKER, DRIVE_CHECK_MARKER, CHECK_PDF_MARKER, LIST_PDF_MARKER, BUNDLE_MARKER)):
                         print(line, end="", flush=True)
                 if hang_watchdog and hang_timer is None and self._is_connection_lost_line(line):
                     hang_timer = threading.Timer(self.hang_grace_seconds, _kill_if_hung)
@@ -653,12 +675,24 @@ class ColabRunner:
                 hang_watchdog=True,
             )
             last_res = res
-            if res.returncode == 0:
+            combined = f"{res.stdout}\n{res.stderr}"
+            remote_exc = self._detect_ipython_exception(combined) if not self.dry_run else None
+
+            if res.returncode == 0 and remote_exc is None:
                 if attempt > 1:
                     self.logger.info(stage, f"✅ WebSocket 重连后执行成功（第 {attempt}/{max_attempts} 次尝试）。")
                 return res
 
-            combined = f"{res.stdout}\n{res.stderr}"
+            if res.returncode == 0 and remote_exc is not None:
+                # google-colab-cli 在远程单元抛未捕获异常时仍可能返回 rc=0，主动拦截为非零失败
+                self.logger.error(
+                    stage,
+                    f"检测到远程脚本抛出未捕获异常（colab 返回 rc=0）: {remote_exc}",
+                    console=False,
+                )
+                last_res = subprocess.CompletedProcess(res.args, 1, res.stdout, res.stderr)
+                break
+
             if retry_on_disconnect and self._is_connection_lost_output(combined):
                 self.exec_disconnect_retries.append(
                     {
@@ -682,7 +716,8 @@ class ColabRunner:
 
         assert last_res is not None
         if check and last_res.returncode != 0:
-            detail = self._extract_concise_error(f"{last_res.stdout}\n{last_res.stderr}")
+            combined = f"{last_res.stdout}\n{last_res.stderr}"
+            detail = self._detect_ipython_exception(combined) or self._extract_concise_error(combined)
             raise PipelineError(
                 f"远程执行失败 [{stage}] (exit={last_res.returncode}): {format_cmd([self.colab_bin, *args])}\n{detail}"
             )
@@ -970,16 +1005,65 @@ class ColabRunner:
                 )
             self.gpu = next_gpu
 
+    def _check_drive_mounted(self, drive_mount: str) -> bool:
+        """实测远程 VM 上 Google Drive 是否真正处于挂载状态。"""
+        if self.dry_run:
+            return True
+        code = (
+            "import json, os\n"
+            f"mounted = os.path.ismount({drive_mount!r})\n"
+            f"print({DRIVE_CHECK_MARKER!r} + json.dumps({{'mounted': mounted}}), flush=True)\n"
+        )
+        res = self.exec_code(code, stage="DRIVE_CHECK", timeout=30, capture=True, check=False)
+        if res.returncode != 0:
+            return False
+        parsed = extract_marker_json(f"{res.stdout}\n{res.stderr}", DRIVE_CHECK_MARKER)
+        return bool(parsed and parsed.get("mounted"))
+
     def mount_drive(self, drive_mount: str) -> None:
         args = ["drivemount", "-s", self.session]
         if posixpath.normpath(drive_mount) != DEFAULT_DRIVE_MOUNT:
             args.append(drive_mount)
-        self.logger.info("DRIVE", f"💾 正在挂载 Google Drive -> {drive_mount} ...")
-        self._run_stream(args, stage="DRIVE_MOUNT", capture=False, check=True)
-        if not self.dry_run:
-            # 挂载后短暂等待 2s，避免立即发起新 WebSocket exec 时遇到瞬时断连
-            self.logger.debug("DRIVE", "Drive 挂载完成，等待 2s 让远程隧道稳定...")
-            time.sleep(2.0)
+        if self.dry_run:
+            self.logger.info("DRIVE", f"💾 正在挂载 Google Drive -> {drive_mount} ...")
+            self._run_stream(args, stage="DRIVE_MOUNT", capture=False, check=True)
+            return
+
+        attempt = 0
+        while True:
+            attempt += 1
+            suffix = "" if attempt == 1 else f"（第 {attempt} 次尝试）"
+            self.logger.info("DRIVE", f"💾 正在挂载 Google Drive -> {drive_mount} ...{suffix}")
+            res = self._run_stream(args, stage="DRIVE_MOUNT", capture=False, check=False)
+            combined = f"{res.stdout}\n{res.stderr}"
+            remote_exc = self._detect_ipython_exception(combined)
+
+            if self._check_drive_mounted(drive_mount):
+                self.logger.info("DRIVE", f"✅ 已确认 Google Drive 挂载成功: {drive_mount}")
+                time.sleep(1.0)
+                return
+
+            reason = remote_exc or (
+                self._extract_concise_error(combined) if res.returncode != 0 else "挂载后未检测到有效挂载点"
+            )
+            self.logger.warn(
+                "DRIVE",
+                f"\n⚠️ Google Drive 挂载失败: {reason}\n"
+                "   （常见原因：浏览器 OAuth 授权耗时超过 Colab 默认 2 分钟超时 `timeout_ms=120000`）",
+            )
+            prompt = (
+                f"当前会话 `{self.session}` (GPU={self.gpu}) 仍保持存活。"
+                "按回车立即重新挂载 Google Drive，输入 q 退出: "
+            )
+            try:
+                choice = input(prompt).strip().lower()
+            except EOFError:
+                self.logger.warn("DRIVE", "检测到非交互终端 (EOF)，无法重试 Drive 挂载。")
+                raise PipelineError(f"Google Drive 挂载失败 ({drive_mount}): {reason}")
+
+            self.logger.debug("DRIVE", f"用户 Drive 重挂选择: {choice!r}")
+            if choice in ("q", "quit", "exit", "n", "no"):
+                raise PipelineError(f"Google Drive 挂载失败 ({drive_mount})，用户选择退出: {reason}")
 
     def download(self, remote_path: str, local_path: Path) -> None:
         if not self.dry_run:
@@ -1204,7 +1288,7 @@ def verify_remote_pdfs(runner: ColabRunner, logger: RunLogger, jobs: list[OcrJob
         if item["exists"]:
             logger.info("VERIFY_PDF", f"📄 已确认云盘文件: {item['path']} ({format_bytes(item['size'])})")
         else:
-            msg = f"❌ 云盘中找不到文件: {item['path']}"
+            msg = f"云盘中找不到文件: {item['path']}"
             if item["suggestions"]:
                 msg += "\n   该目录下现有的 PDF 文件:\n   - " + "\n   - ".join(item["suggestions"])
             missing_msgs.append(msg)
@@ -1852,7 +1936,9 @@ def main(argv: list[str] | None = None) -> int:
         final_status = "failed"
         final_error = str(exc)
         logger.exception("ERROR", exc)
-        logger.error("ERROR", f"\n❌ {exc}")
+        err_text = str(exc)
+        prefix = "" if err_text.lstrip().startswith("❌") else "❌ "
+        logger.error("ERROR", f"\n{prefix}{err_text}")
         return 1
     except KeyboardInterrupt as exc:
         exit_code = 130
