@@ -608,6 +608,21 @@ class ColabRunner:
             for k in ("invalid choice", "unsupported gpu", "unknown gpu", "invalid gpu", "not a valid gpu")
         )
 
+    @staticmethod
+    def _extract_concise_error(text: str) -> str:
+        """从 colab 输出中提取精简错误原因，过滤 Python Traceback 栈帧以免刷屏控制台。"""
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return "(无错误输出)"
+        filtered = [
+            line
+            for line in lines
+            if not line.startswith("Traceback (most recent call last):")
+            and not re.match(r'^File ".*", line \d+', line)
+            and not (set(line) <= {"^", "~", "-"})
+        ]
+        return filtered[-1] if filtered else lines[-1]
+
     def _prompt_gpu_switch(self, failed_gpus: set[str]) -> str | None:
         """展示 Colab 支持的 GPU 列表并交互式询问用户是否更换 GPU。
 
@@ -705,17 +720,18 @@ class ColabRunner:
             if self.high_mem:
                 args.append("--high-mem")
 
-            last_err_tail = ""
+            last_err_summary = ""
             for attempt in range(1, self.gpu_retries + 1):
                 self.logger.info(
                     "SESSION",
                     f"🚀 正在创建 Colab 会话 `{self.session}` (GPU={cur_gpu}，第 {attempt}/{self.gpu_retries} 次尝试)...",
                 )
                 t0 = time.monotonic()
-                res = self._run_stream(args, stage="SESSION_NEW", capture=False, check=False)
+                # 使用 capture=True，将 colab 失败时的完整 Traceback 仅写入日志文件，避免在控制台刷屏
+                res = self._run_stream(args, stage="SESSION_NEW", capture=True, check=False)
                 elapsed = round(time.monotonic() - t0, 2)
                 combined_out = f"{res.stdout}\n{res.stderr}".strip()
-                last_err_tail = "\n".join(combined_out.splitlines()[-5:]) if combined_out else ""
+                last_err_summary = self._extract_concise_error(combined_out) if res.returncode != 0 else ""
 
                 self.gpu_attempts.append(
                     {
@@ -724,7 +740,7 @@ class ColabRunner:
                         "max_attempts": self.gpu_retries,
                         "returncode": res.returncode,
                         "elapsed_s": elapsed,
-                        "error_tail": "" if res.returncode == 0 else last_err_tail,
+                        "error_summary": last_err_summary,
                     }
                 )
 
@@ -737,15 +753,19 @@ class ColabRunner:
                     return
 
                 if self._is_auth_error(combined_out):
-                    raise PipelineError(f"Colab CLI 认证异常，请先登录认证:\n{last_err_tail}")
+                    raise PipelineError(f"Colab CLI 认证异常，请先登录认证: {last_err_summary}")
 
                 if self._is_invalid_gpu_error(combined_out):
-                    self.logger.warn("SESSION_NEW", f"⚠️ Colab CLI 不识别 GPU 类型 `{cur_gpu}`，跳过后续重试。")
+                    self.logger.warn(
+                        "SESSION_NEW",
+                        f"⚠️ Colab CLI 不识别 GPU 类型 `{cur_gpu}` ({last_err_summary})，跳过后续重试。",
+                    )
                     break
 
                 self.logger.warn(
                     "SESSION_NEW",
-                    f"⚠️ 申请 GPU={cur_gpu} 失败 (第 {attempt}/{self.gpu_retries} 次，exit={res.returncode}，耗时 {elapsed:.1f}s)",
+                    f"⚠️ 申请 GPU={cur_gpu} 失败 (第 {attempt}/{self.gpu_retries} 次，exit={res.returncode}，"
+                    f"耗时 {elapsed:.1f}s) — {last_err_summary}（完整堆栈已写入日志）",
                 )
                 if attempt < self.gpu_retries and self.gpu_retry_delay > 0:
                     self.logger.info(
@@ -776,7 +796,7 @@ class ColabRunner:
             if next_gpu is None:
                 raise PipelineError(
                     f"未能抢到可用 GPU（已尝试: {', '.join(sorted(failed_gpus))}），"
-                    f"最后错误:\n{last_err_tail or '(无额外输出)'}"
+                    f"最后错误: {last_err_summary or '(无额外输出)'}（完整堆栈请查看日志）"
                 )
             self.gpu = next_gpu
 
