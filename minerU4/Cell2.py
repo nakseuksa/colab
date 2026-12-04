@@ -61,6 +61,7 @@ def copy_models_atomically(src_dir: Path, dst_dir: Path) -> None:
     )
 
     copied_bytes = 0
+    copy_t0 = time.monotonic()
     last_report = time.time()
     for idx, (s_file, d_file, size) in enumerate(files_to_copy, start=1):
         shutil.copy2(s_file, d_file)
@@ -77,7 +78,7 @@ def copy_models_atomically(src_dir: Path, dst_dir: Path) -> None:
 
     (tmp_dir / ".copy_complete").write_text(f"copied_at={time.time():.0f}\n", encoding="utf-8")
     tmp_dir.rename(dst_dir)
-    print(f"✅ 模型原子拷贝完成: {dst_dir}", flush=True)
+    print(f"✅ 模型原子拷贝完成: {dst_dir} (耗时 {time.monotonic() - copy_t0:.1f}s)", flush=True)
 
 
 def write_local_config(local_home: Path, local_models_dir: Path) -> Path:
@@ -147,6 +148,12 @@ _patch_cudnn()
 
 
 def main() -> None:
+    t0 = time.monotonic()
+    print(
+        f"🔎 [Cell2] DRIVE_MODELS_DIR={DRIVE_MODELS_DIR} | LOCAL_MODELS_DIR={LOCAL_MODELS_DIR} | "
+        f"LOCAL_MINERU_HOME={LOCAL_MINERU_HOME} | DISABLE_CUDNN={DISABLE_CUDNN}",
+        flush=True,
+    )
     copy_models_atomically(DRIVE_MODELS_DIR, LOCAL_MODELS_DIR)
     write_local_config(LOCAL_MINERU_HOME, LOCAL_MODELS_DIR)
 
@@ -167,7 +174,11 @@ def main() -> None:
         "LOCAL_MODELS_DIR": str(LOCAL_MODELS_DIR),
     }
     ENV_STATE_FILE.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"💾 已持久化本地运行环境契约: {ENV_STATE_FILE}", flush=True)
+    print(
+        f"💾 已持久化本地运行环境契约: {ENV_STATE_FILE} (总耗时 {time.monotonic() - t0:.1f}s) -> "
+        f"{json.dumps(state, ensure_ascii=False)}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

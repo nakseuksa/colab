@@ -9,6 +9,7 @@ Colab CLI 用法:
 import os
 import sys
 import subprocess
+import time
 
 DRIVE_MOUNT_POINT = os.environ.get("DRIVE_MOUNT_POINT", "/content/drive")
 MINERU_SPEC = os.environ.get("MINERU_SPEC", "mineru[full]>=4.0,<5")
@@ -40,6 +41,7 @@ def ensure_drive_mounted(mount_point: str = DRIVE_MOUNT_POINT) -> bool:
 
 def run_cmd(cmd: list[str], desc: str) -> None:
     """以纯 Python subprocess 执行命令并通过 sys.stdout 实时流式输出（确保 Jupyter/Colab CLI 可见），非零退出码立即中止。"""
+    t0 = time.monotonic()
     print(f"📦 {desc}: {' '.join(cmd)}", flush=True)
     proc = subprocess.Popen(
         cmd,
@@ -52,15 +54,24 @@ def run_cmd(cmd: list[str], desc: str) -> None:
     for line in proc.stdout:
         print(line, end="", flush=True)
     proc.wait()
+    elapsed = time.monotonic() - t0
     if proc.returncode != 0:
+        print(f"❌ {desc} 失败 (exit={proc.returncode}, 耗时 {elapsed:.1f}s)", flush=True)
         raise subprocess.CalledProcessError(proc.returncode, cmd)
+    print(f"⏱️ {desc} 完成 (耗时 {elapsed:.1f}s)", flush=True)
 
 
 def main() -> None:
+    t0 = time.monotonic()
+    print(
+        f"🔎 [Cell1] Python={sys.version.split()[0]} ({sys.executable}) | "
+        f"DRIVE_MOUNT_POINT={DRIVE_MOUNT_POINT} | MINERU_SPEC={MINERU_SPEC}",
+        flush=True,
+    )
     ensure_drive_mounted()
     run_cmd([sys.executable, "-m", "pip", "install", "-U", "uv"], "安装/升级 uv")
     run_cmd(["uv", "pip", "install", "--system", "-U", MINERU_SPEC], f"安装 {MINERU_SPEC}")
-    print("✅ MinerU 4.0 环境依赖安装完成！", flush=True)
+    print(f"✅ MinerU 4.0 环境依赖安装完成！(总耗时 {time.monotonic() - t0:.1f}s)", flush=True)
 
 
 if __name__ == "__main__":
