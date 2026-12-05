@@ -83,6 +83,14 @@ def load_mineru_subprocess_env() -> dict[str, str]:
             "⚠️ 未检测到 Step 2 环境状态文件或 MINERU_HOME，mineru-kit 可能使用默认缓存路径。",
             flush=True,
         )
+    # 抑制 vLLM / transformers / pandas 冗长 INFO 与无害 Warning 刷屏（仍保留 ERROR 与异常）
+    env.setdefault("VLLM_LOGGING_LEVEL", "ERROR")
+    env.setdefault("TRANSFORMERS_VERBOSITY", "error")
+    env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    env.setdefault(
+        "PYTHONWARNINGS",
+        "ignore::UserWarning,ignore::DeprecationWarning,ignore::FutureWarning",
+    )
     return env
 
 

@@ -69,6 +69,65 @@ ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 IPYTHON_TRACEBACK_RE = re.compile(
     r"-{20,}\s*([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Exit|Interrupt|Warning)?)\s+Traceback \(most recent call last\)"
 )
+WORKER_PREFIX_RE = re.compile(r"^\([A-Za-z0-9_.-]+\s+pid=\d+\) ?")
+NOISY_REMOTE_LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    # transformers 配置与弃用刷屏（兼容被截断左括号的 `transformers]` 形式）
+    re.compile(r"^\[?transformers\]\s+", re.IGNORECASE),
+    # vLLM 常规 INFO / 非致命 WARNING（保留 ERROR / CRITICAL）
+    re.compile(r"^(?:INFO|WARNING)\s+\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\[[^\]]+\]"),
+    # torch._inductor / distributed rank 级 INFO / WARNING（保留 E/F）
+    re.compile(r"^\[rank\d+\]:[IW]\d{4}\s+\d{2}:\d{2}:\d{2}"),
+    # HuggingFace Hub 未设置 HF_TOKEN 的重复告警
+    re.compile(r"^(?:Warning:\s+You are sending unauthenticated requests to the HF Hub|WARNING:huggingface_hub\.)"),
+)
+PYTHON_WARNING_LINE_RE = re.compile(
+    r"^.+:\d+:\s*(?:UserWarning|DeprecationWarning|FutureWarning|PendingDeprecationWarning):\s+"
+)
+
+
+class RemoteNoiseFilter:
+    """过滤云端推理框架（vLLM / transformers / pandas 等）的冗长 INFO 与无害 Warning。
+
+    仅过滤明确的噪声行，绝不吞掉 ERROR/CRITICAL/Traceback/MinerU 主进度与心跳日志。
+    """
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled
+        self.suppressed_count = 0
+        self._expect_warning_context = False
+
+    def should_suppress(self, raw_line: str) -> bool:
+        if not self.enabled:
+            return False
+
+        clean = ANSI_ESCAPE_RE.sub("", raw_line).rstrip("\r\n")
+        prefix_match = WORKER_PREFIX_RE.match(clean)
+        body = clean[prefix_match.end() :] if prefix_match else clean
+        stripped = body.strip()
+
+        if self._expect_warning_context:
+            self._expect_warning_context = False
+            # Python warnings 输出源码上下文行通常以 2+ 空格缩进（如 `  from pandas.core import (`）
+            if body.startswith("  ") and stripped:
+                self.suppressed_count += 1
+                return True
+
+        # 仅有 `(EngineCore pid=...)` 前缀的空行
+        if prefix_match and not stripped:
+            self.suppressed_count += 1
+            return True
+
+        if PYTHON_WARNING_LINE_RE.match(stripped):
+            self._expect_warning_context = True
+            self.suppressed_count += 1
+            return True
+
+        for pat in NOISY_REMOTE_LINE_PATTERNS:
+            if pat.match(stripped):
+                self.suppressed_count += 1
+                return True
+
+        return False
 
 DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive"
 DEFAULT_DRIVE_WORK_ROOT = "/content/drive/MyDrive/mineru_ocr_jobs"
@@ -454,6 +513,7 @@ class ColabRunner:
         exec_retries: int = DEFAULT_EXEC_RETRIES,
         exec_retry_delay: float = DEFAULT_EXEC_RETRY_DELAY,
         hang_grace_seconds: float = DEFAULT_HANG_GRACE_SECONDS,
+        filter_remote_noise: bool = True,
         dry_run: bool = False,
     ) -> None:
         self.colab_bin = colab_bin
@@ -468,6 +528,7 @@ class ColabRunner:
         self.exec_retries = max(1, exec_retries)
         self.exec_retry_delay = max(0.0, exec_retry_delay)
         self.hang_grace_seconds = max(0.5, hang_grace_seconds)
+        self.filter_remote_noise = filter_remote_noise
         self.dry_run = dry_run
         self.session_active = False
         self.gpu_attempts: list[dict[str, Any]] = []
@@ -603,6 +664,7 @@ class ColabRunner:
                     pass
 
         lines: list[str] = []
+        noise_filter = RemoteNoiseFilter(enabled=(not capture and self.filter_remote_noise))
         hang_timer: threading.Timer | None = None
         killed_due_to_hang = False
 
@@ -620,11 +682,11 @@ class ColabRunner:
         try:
             for line in proc_stream.stdout:
                 lines.append(line)
-                # 所有远程输出（包含 marker JSON）均完整写入日志文件，便于 AI 排障
                 if not capture:
-                    self.logger.remote_line(stage, line)
-                    if not line.startswith((PROBE_MARKER, DRIVE_CHECK_MARKER, CHECK_PDF_MARKER, LIST_PDF_MARKER, BUNDLE_MARKER)):
-                        print(line, end="", flush=True)
+                    if not noise_filter.should_suppress(line):
+                        self.logger.remote_line(stage, line)
+                        if not line.startswith((PROBE_MARKER, DRIVE_CHECK_MARKER, CHECK_PDF_MARKER, LIST_PDF_MARKER, BUNDLE_MARKER)):
+                            print(line, end="", flush=True)
                 if hang_watchdog and hang_timer is None and self._is_connection_lost_line(line):
                     hang_timer = threading.Timer(self.hang_grace_seconds, _kill_if_hung)
                     hang_timer.daemon = True
@@ -643,6 +705,7 @@ class ColabRunner:
         self.logger.debug(
             stage,
             f"CMD_END rc={returncode} elapsed={elapsed:.2f}s output_lines={len(lines)} "
+            f"suppressed_noise_lines={noise_filter.suppressed_count} "
             f"killed_due_to_hang={killed_due_to_hang} cmd={cmd_str}",
         )
         if check and returncode != 0:
@@ -1747,6 +1810,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="禁用本地日志文件写入（默认开启）",
     )
+    log_group.add_argument(
+        "--verbose-remote",
+        action="store_true",
+        help="不过滤云端 vLLM/transformers 等冗长 INFO/Warning 输出（默认自动过滤以保持控制台与日志清爽）",
+    )
 
     misc_group = parser.add_argument_group("辅助选项")
     misc_group.add_argument(
@@ -1816,6 +1884,7 @@ def main(argv: list[str] | None = None) -> int:
         gpu_fallback=gpu_fallback_list,
         exec_retries=args.exec_retries,
         exec_retry_delay=args.exec_retry_delay,
+        filter_remote_noise=not args.verbose_remote,
         dry_run=args.dry_run,
     )
 
