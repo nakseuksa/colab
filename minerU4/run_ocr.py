@@ -4,7 +4,8 @@
 功能:
 1. 自动复用已有 Colab 会话；若会话不存在则新建 GPU 运行时（默认 L4）、挂载 Google Drive，
    并按需自动执行 Cell1.py（安装 MinerU 4.0）与 Cell2.py（原子拷贝模型到本地高速盘）。
-2. 支持命令行传入一个或多个 Google Drive 内的 PDF 文件名/路径，也支持无参数交互式输入与云盘列表浏览。
+2. 支持命令行传入一个或多个 Google Drive 内的 PDF 文件路径或目录路径（给定目录时自动扫描该当前目录下的所有 PDF，
+   不递归子目录，并逐个串行 OCR），也支持无参数交互式输入与云盘列表浏览。
 3. 自动为每个 PDF 在 Google Drive 分配独立的中间批次 ZIP 目录（支持断线重连与断点续传）与合并目录，
    依次执行 Cell3.py（分批 OCR）与 Cell4.py（按页码数值顺序合并为 full_book.md + images/）。
 4. 在 Colab 本地高速盘将合并结果打包为单个 ZIP，经 colab download 高速拉取到本地后自动校验并安全解压。
@@ -13,14 +14,18 @@
    远程标准输出/错误、JSON 状态快照、异常堆栈与最终汇总），并维护 log/latest.log 软链，便于回溯或交给 AI 排障。
 
 示例:
-    # 交互式输入 PDF 文件名
+    # 交互式输入 PDF 文件名或云盘目录
     python3 run_ocr.py
 
     # 直接指定 Google Drive 根目录下的 PDF 文件名
     python3 run_ocr.py 预代数_5_8.pdf
 
-    # 指定子目录路径或完整云盘路径，完成后自动关闭会话
-    python3 run_ocr.py books/math.pdf /content/drive/MyDrive/physics.pdf --stop
+    # 指定 Google Drive 目录（仅扫描该当前目录下所有 PDF 并逐个 OCR）
+    python3 run_ocr.py books/
+    python3 run_ocr.py /content/drive/MyDrive/books --stop
+
+    # 指定多个 PDF 或目录混合处理，完成后自动关闭会话
+    python3 run_ocr.py books/math.pdf /content/drive/MyDrive/physics_dir --stop
 
     # 浏览 Google Drive 中的 PDF 文件
     python3 run_ocr.py --list-drive
@@ -376,11 +381,20 @@ class RunLogger:
                 self._fp = None
 
 
+def natural_sort_key(name: str) -> tuple[list[int | str], str]:
+    """自然排序键：确保如 革命2.pdf 排在 革命10.pdf 之前，同时避免 int/str 混比。"""
+    parts: list[int | str] = [
+        int(part) if part.isdigit() else part.lower()
+        for part in re.split(r"(\d+)", name)
+    ]
+    return parts, name
+
+
 def resolve_drive_pdf_path(raw_input: str, drive_mount: str, drive_root: str) -> str:
-    """将用户输入的相对文件名或云盘路径规范化为 Colab 内的绝对路径。"""
+    """将用户输入的相对文件名/目录名或云盘路径规范化为 Colab 内的绝对路径。"""
     text = raw_input.strip().strip('"').strip("'")
     if not text:
-        raise PipelineError("输入的 PDF 路径为空。")
+        raise PipelineError("输入的 PDF 或目录路径为空。")
 
     mount_norm = posixpath.normpath(drive_mount)
     root_norm = posixpath.normpath(drive_root)
@@ -1202,19 +1216,15 @@ class ColabRunner:
         return parsed
 
 
-def ensure_environment_ready(
+def ensure_session_and_drive_ready(
     runner: ColabRunner,
     logger: RunLogger,
     *,
     drive_mount: str,
-    drive_models_dir: str,
     local_models_dir: str,
     env_state_file: str,
-    disable_cudnn: bool,
-    force_setup: bool,
-    need_mineru: bool = True,
-) -> None:
-    """确保 Colab 会话存活、Drive 已挂载，并按需运行 Cell1 & Cell2。"""
+) -> dict[str, Any]:
+    """确保 Colab 会话存活且 Google Drive 已挂载，返回远程环境探测状态。"""
     logger.info("ENV", f"🔎 检查 Colab 会话 `{runner.session}` 状态...")
     state = runner.probe_session(drive_mount, local_models_dir, env_state_file)
 
@@ -1239,11 +1249,23 @@ def ensure_environment_ready(
         )
         if not state.get("drive_mounted"):
             runner.mount_drive(drive_mount)
+            state["drive_mounted"] = True
+    return state
 
-    if not need_mineru:
-        logger.debug("ENV", "need_mineru=False，跳过 Cell1 / Cell2 检查")
-        return
 
+def ensure_mineru_ready(
+    runner: ColabRunner,
+    logger: RunLogger,
+    state: dict[str, Any],
+    *,
+    drive_mount: str,
+    drive_models_dir: str,
+    local_models_dir: str,
+    env_state_file: str,
+    disable_cudnn: bool,
+    force_setup: bool,
+) -> None:
+    """按需运行 Cell1（安装 MinerU）和 Cell2（同步模型与环境契约）。"""
     if force_setup or not state.get("mineru_installed"):
         logger.info("CELL1", "\n=== Step 1/4: 安装依赖 (Cell1.py) ===")
         runner.exec_file(
@@ -1270,6 +1292,44 @@ def ensure_environment_ready(
         )
     else:
         logger.info("CELL2", "⏭️ 跳过 Cell2.py（本地高速盘模型与环境契约已就绪）。")
+
+
+def ensure_environment_ready(
+    runner: ColabRunner,
+    logger: RunLogger,
+    *,
+    drive_mount: str,
+    drive_models_dir: str,
+    local_models_dir: str,
+    env_state_file: str,
+    disable_cudnn: bool,
+    force_setup: bool,
+    need_mineru: bool = True,
+) -> dict[str, Any]:
+    """确保 Colab 会话存活、Drive 已挂载，并按需运行 Cell1 & Cell2。"""
+    state = ensure_session_and_drive_ready(
+        runner,
+        logger,
+        drive_mount=drive_mount,
+        local_models_dir=local_models_dir,
+        env_state_file=env_state_file,
+    )
+    if not need_mineru:
+        logger.debug("ENV", "need_mineru=False，跳过 Cell1 / Cell2 检查")
+        return state
+
+    ensure_mineru_ready(
+        runner,
+        logger,
+        state,
+        drive_mount=drive_mount,
+        drive_models_dir=drive_models_dir,
+        local_models_dir=local_models_dir,
+        env_state_file=env_state_file,
+        disable_cudnn=disable_cudnn,
+        force_setup=force_setup,
+    )
+    return state
 
 
 def list_drive_pdfs(
@@ -1318,46 +1378,145 @@ def list_drive_pdfs(
     return files
 
 
-def verify_remote_pdfs(runner: ColabRunner, logger: RunLogger, jobs: list[OcrJob]) -> None:
-    """在开始耗时 OCR 前统一校验所有目标 PDF 是否存在于 Google Drive。"""
+def resolve_and_verify_remote_inputs(
+    runner: ColabRunner,
+    logger: RunLogger,
+    raw_inputs: list[str],
+    *,
+    drive_mount: str,
+    drive_root: str,
+    download_only: bool = False,
+) -> list[str]:
+    """校验远程 Google Drive 输入路径；若是目录则仅扫描该当前目录下的所有 PDF 并展开。"""
+    normalized_paths = [resolve_drive_pdf_path(raw, drive_mount, drive_root) for raw in raw_inputs]
     if runner.dry_run:
-        return
+        logger.info(
+            "VERIFY_PDF",
+            f"[DRY-RUN] 校验/展开云盘输入路径（若为目录将仅扫描当前目录下所有 PDF）: {', '.join(normalized_paths)}",
+        )
+        return normalized_paths
 
-    paths = [j.remote_pdf_path for j in jobs]
     code = (
-        "import json\n"
+        "import json, re\n"
         "from pathlib import Path\n"
-        f"paths = {paths!r}\n"
+        f"paths = {normalized_paths!r}\n"
+        "def nat_key(name):\n"
+        "    return ([int(s) if s.isdigit() else s.lower() for s in re.split(r'(\\d+)', name)], name)\n"
         "results = []\n"
         "for p_str in paths:\n"
         "    p = Path(p_str)\n"
-        "    if p.is_file():\n"
-        "        results.append({'path': p_str, 'exists': True, 'size': p.stat().st_size, 'suggestions': []})\n"
+        "    if p.is_dir():\n"
+        "        pdfs = []\n"
+        "        subdirs = []\n"
+        "        for child in p.iterdir():\n"
+        "            if child.name.startswith('.'):\n"
+        "                continue\n"
+        "            if child.is_file() and child.suffix.lower() == '.pdf':\n"
+        "                try:\n"
+        "                    sz = child.stat().st_size\n"
+        "                except OSError:\n"
+        "                    sz = 0\n"
+        "                pdfs.append({'path': str(child), 'name': child.name, 'size': sz})\n"
+        "            elif child.is_dir():\n"
+        "                subdirs.append(child.name)\n"
+        "        pdfs.sort(key=lambda item: nat_key(item['name']))\n"
+        "        subdirs.sort(key=nat_key)\n"
+        "        results.append({'path': p_str, 'kind': 'dir', 'files': pdfs, 'subdirs': subdirs[:10]})\n"
+        "    elif p.is_file():\n"
+        "        try:\n"
+        "            sz = p.stat().st_size\n"
+        "        except OSError:\n"
+        "            sz = 0\n"
+        "        results.append({'path': p_str, 'kind': 'file', 'size': sz})\n"
         "    else:\n"
         "        sugg = []\n"
         "        if p.parent.is_dir():\n"
-        "            sugg = sorted([f.name for f in p.parent.iterdir() if f.is_file() and f.suffix.lower() == '.pdf'])[:20]\n"
-        "        results.append({'path': p_str, 'exists': False, 'size': 0, 'suggestions': sugg})\n"
+        "            sugg = sorted(\n"
+        "                [f.name for f in p.parent.iterdir() if not f.name.startswith('.') and f.is_file() and f.suffix.lower() == '.pdf'],\n"
+        "                key=nat_key,\n"
+        "            )[:20]\n"
+        "        results.append({'path': p_str, 'kind': 'missing', 'suggestions': sugg})\n"
         f"print({CHECK_PDF_MARKER!r} + json.dumps({{'results': results}}, ensure_ascii=False), flush=True)\n"
     )
     res = runner.exec_code(code, stage="VERIFY_PDF", timeout=60, capture=True, check=True)
     data = extract_marker_json(f"{res.stdout}\n{res.stderr}", CHECK_PDF_MARKER)
-    if not data:
-        raise PipelineError("无法解析远程 PDF 校验结果。")
-    logger.json_block("DEBUG", "VERIFY_PDF", "远程 PDF 校验结果", data)
+    if not data or "results" not in data:
+        raise PipelineError("无法解析远程 PDF/目录 校验结果。")
+    logger.json_block("DEBUG", "VERIFY_PDF", "远程 PDF/目录 校验与展开结果", data)
 
-    missing_msgs: list[str] = []
+    expanded_paths: list[str] = []
+    seen_paths: set[str] = set()
+    error_msgs: list[str] = []
+
+    def _add_unique(path_str: str) -> bool:
+        norm = posixpath.normpath(path_str)
+        if norm in seen_paths:
+            logger.debug("VERIFY_PDF", f"跳过重复 PDF 路径: {norm}")
+            return False
+        seen_paths.add(norm)
+        expanded_paths.append(norm)
+        return True
+
     for item in data["results"]:
-        if item["exists"]:
-            logger.info("VERIFY_PDF", f"📄 已确认云盘文件: {item['path']} ({format_bytes(item['size'])})")
+        kind = item.get("kind")
+        p_str = item["path"]
+        if kind == "dir":
+            files = sorted(item.get("files", []), key=lambda f: natural_sort_key(f["name"]))
+            if not files:
+                msg = f"云盘目录中未找到 PDF 文件（仅扫描当前目录，不递归子目录）: {p_str}"
+                subdirs = item.get("subdirs") or []
+                if subdirs:
+                    msg += "\n   该目录下存在子目录（如需处理请直接指定对应子目录）:\n   - " + "\n   - ".join(subdirs)
+                error_msgs.append(msg)
+                continue
+            logger.info(
+                "VERIFY_PDF",
+                f"📂 已扫描云盘目录: {p_str}（仅当前目录，共发现 {len(files)} 个 PDF）:",
+            )
+            for idx, f_item in enumerate(files, start=1):
+                logger.info(
+                    "VERIFY_PDF",
+                    f"   [{idx}] {f_item['name']} ({format_bytes(f_item.get('size', 0))})",
+                )
+                _add_unique(f_item["path"])
+        elif kind == "file":
+            logger.info("VERIFY_PDF", f"📄 已确认云盘文件: {p_str} ({format_bytes(item.get('size', 0))})")
+            _add_unique(p_str)
         else:
-            msg = f"云盘中找不到文件: {item['path']}"
-            if item["suggestions"]:
-                msg += "\n   该目录下现有的 PDF 文件:\n   - " + "\n   - ".join(item["suggestions"])
-            missing_msgs.append(msg)
+            if download_only:
+                logger.info(
+                    "VERIFY_PDF",
+                    f"ℹ️ --download-only 模式：未在云盘检测到源 PDF（将直接按任务名合并/下载已有结果）: {p_str}",
+                )
+                _add_unique(p_str)
+                continue
+            msg = f"云盘中找不到文件或目录: {p_str}"
+            suggestions = item.get("suggestions") or []
+            if suggestions:
+                msg += "\n   该目录下现有的 PDF 文件:\n   - " + "\n   - ".join(suggestions)
+            error_msgs.append(msg)
 
-    if missing_msgs:
-        raise PipelineError("\n".join(missing_msgs))
+    if error_msgs:
+        raise PipelineError("\n".join(error_msgs))
+
+    if not expanded_paths:
+        raise PipelineError("未解析到任何待处理的 PDF 文件。")
+
+    return expanded_paths
+
+
+def verify_remote_pdfs(runner: ColabRunner, logger: RunLogger, jobs: list[OcrJob]) -> None:
+    """兼容旧接口：统一校验所有目标 PDF 是否存在于 Google Drive。"""
+    if runner.dry_run:
+        return
+    resolve_and_verify_remote_inputs(
+        runner,
+        logger,
+        [j.remote_pdf_path for j in jobs],
+        drive_mount=DEFAULT_DRIVE_MOUNT,
+        drive_root=DEFAULT_DRIVE_ROOT,
+        download_only=False,
+    )
 
 
 def pack_remote_merged_dir(runner: ColabRunner, logger: RunLogger, job: OcrJob) -> dict[str, Any]:
@@ -1443,12 +1602,12 @@ def prompt_interactive_inputs(
     """无命令行文件参数时的交互式输入（支持输入 ls 浏览云盘 PDF 并按序号选择）。"""
     cached_pdfs: list[dict[str, Any]] = []
     logger.info("INTERACTIVE", f"📂 当前默认 Google Drive 根目录: {drive_root}")
-    print("💡 提示: 可输入文件名（如 `预代数_5_8.pdf`）、相对路径（如 `books/a.pdf`）或完整 `/content/drive/...` 路径。", flush=True)
-    print("💡 多个文件请用逗号分隔；输入 `ls` 浏览云盘 PDF；输入 `q` 退出。\n", flush=True)
+    print("💡 提示: 可输入 PDF 文件名（如 `预代数_5_8.pdf`）、云盘目录（如 `books/`，仅扫描当前目录下所有 PDF）或完整 `/content/drive/...` 路径。", flush=True)
+    print("💡 多个文件或目录请用逗号分隔；输入 `ls [目录]` 浏览云盘 PDF；输入 `q` 退出。\n", flush=True)
 
     while True:
         try:
-            raw = input("请输入待 OCR 的 PDF（或 ls / q）: ").strip()
+            raw = input("请输入待 OCR 的 PDF 或目录（或 ls / q）: ").strip()
         except (EOFError, KeyboardInterrupt):
             logger.info("INTERACTIVE", "用户取消交互输入。")
             return []
@@ -1485,14 +1644,21 @@ def prompt_interactive_inputs(
             print(f"\n📋 {target_dir} 下的 PDF 文件:", flush=True)
             for idx, item in enumerate(cached_pdfs, start=1):
                 print(f"  [{idx}] {item['rel']} ({format_bytes(item['size'])})", flush=True)
-            print("💡 可直接输入序号（如 `1` 或 `1,3`）或输入文件名：\n", flush=True)
+            print("💡 可直接输入序号（如 `1` 或 `1,3`）、输入 `all` 全选，或输入文件名/目录：\n", flush=True)
             continue
+
+        if raw.lower() in ("all", "*") and cached_pdfs:
+            resolved_inputs = [item["path"] for item in cached_pdfs]
+            logger.json_block("INFO", "INTERACTIVE", "已全选待处理文件", resolved_inputs)
+            return resolved_inputs
 
         tokens = [t.strip() for t in re.split(r"[,，\n]+", raw) if t.strip()]
         resolved_inputs: list[str] = []
         valid = True
         for tok in tokens:
-            if tok.isdigit() and cached_pdfs:
+            if tok.lower() in ("all", "*") and cached_pdfs:
+                resolved_inputs.extend(item["path"] for item in cached_pdfs)
+            elif tok.isdigit() and cached_pdfs:
                 idx = int(tok)
                 if 1 <= idx <= len(cached_pdfs):
                     resolved_inputs.append(cached_pdfs[idx - 1]["path"])
@@ -1645,7 +1811,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "pdfs",
         nargs="*",
-        help="Google Drive 内的 PDF 文件名、相对路径或完整 /content/drive/... 路径（留空则进入交互输入）。",
+        help="Google Drive 内的 PDF 文件路径或目录路径（目录仅扫描当前目录下所有 PDF 并逐个 OCR；留空则进入交互输入）。",
     )
 
     session_group = parser.add_argument_group("Colab 会话与硬件")
@@ -1951,37 +2117,54 @@ def main(argv: list[str] | None = None) -> int:
             if logger.log_path is not None:
                 logger.info("LOG", f"📝 日志文件已更新: {logger.log_path}")
 
-        jobs = build_jobs(
-            raw_inputs=raw_inputs,
-            drive_mount=args.drive_mount,
-            drive_root=args.drive_root,
-            drive_work_root=args.drive_work_root,
-            local_out_root=args.local_out,
-            custom_name=args.name,
-        )
-        logger.json_block(
-            "INFO",
-            "JOB",
-            f"已生成 {len(jobs)} 个任务计划",
-            [{k: str(v) if isinstance(v, Path) else v for k, v in asdict(j).items()} for j in jobs],
-        )
-
         need_mineru = not args.download_only
         try:
-            ensure_environment_ready(
+            env_state = ensure_session_and_drive_ready(
                 runner,
                 logger,
                 drive_mount=args.drive_mount,
-                drive_models_dir=args.drive_models_dir,
                 local_models_dir=args.local_models_dir,
                 env_state_file=args.env_state_file,
-                disable_cudnn=not args.no_disable_cudnn,
-                force_setup=args.force_setup,
-                need_mineru=need_mineru,
             )
 
-            if not args.download_only:
-                verify_remote_pdfs(runner, logger, jobs)
+            resolved_pdf_paths = resolve_and_verify_remote_inputs(
+                runner,
+                logger,
+                raw_inputs,
+                drive_mount=args.drive_mount,
+                drive_root=args.drive_root,
+                download_only=args.download_only,
+            )
+            if args.total_pages > 0 and len(resolved_pdf_paths) > 1:
+                raise PipelineError("--total-pages 仅支持单 PDF 任务。")
+
+            jobs = build_jobs(
+                raw_inputs=resolved_pdf_paths,
+                drive_mount=args.drive_mount,
+                drive_root=args.drive_root,
+                drive_work_root=args.drive_work_root,
+                local_out_root=args.local_out,
+                custom_name=args.name,
+            )
+            logger.json_block(
+                "INFO",
+                "JOB",
+                f"已生成 {len(jobs)} 个任务计划",
+                [{k: str(v) if isinstance(v, Path) else v for k, v in asdict(j).items()} for j in jobs],
+            )
+
+            if need_mineru:
+                ensure_mineru_ready(
+                    runner,
+                    logger,
+                    env_state,
+                    drive_mount=args.drive_mount,
+                    drive_models_dir=args.drive_models_dir,
+                    local_models_dir=args.local_models_dir,
+                    env_state_file=args.env_state_file,
+                    disable_cudnn=not args.no_disable_cudnn,
+                    force_setup=args.force_setup,
+                )
 
             for idx, job in enumerate(jobs, start=1):
                 if len(jobs) > 1:
