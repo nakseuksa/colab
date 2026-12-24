@@ -36,7 +36,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import codecs
 import datetime
+import hashlib
 import json
 import os
 import platform
@@ -50,6 +53,7 @@ import threading
 import time
 import traceback
 import zipfile
+import zlib
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, TextIO
@@ -68,6 +72,11 @@ DEFAULT_EXEC_RETRIES = 3
 DEFAULT_EXEC_RETRY_DELAY = 5.0
 DEFAULT_HANG_GRACE_SECONDS = 5.0
 DEFAULT_COLAB_REQUEST_TIMEOUT = 30
+DEFAULT_POLL_INTERVAL = 5.0
+DEFAULT_POLL_MAX_FAILURES = 12
+BG_REMOTE_ROOT = "/tmp/qwen3_tts_bg"
+BG_POLL_MAX_CHUNK_BYTES = 131072
+LOCAL_TIMEOUT_TAG = "[run_tts] LocalTimeoutError:"
 
 DEFAULT_DRIVE_MOUNT = "/content/drive"
 DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive"
@@ -105,6 +114,9 @@ LIST_BOOKS_MARKER = "__QWEN_TTS_BOOK_LIST__:"
 LIST_VOICES_MARKER = "__QWEN_TTS_VOICE_LIST__:"
 RESULT_MARKER = "__QWEN_TTS_RESULT__:"
 BUNDLE_MARKER = "__QWEN_TTS_BUNDLE__:"
+BG_LAUNCH_MARKER = "__QWEN_TTS_BG_LAUNCH__:"
+BG_POLL_MARKER = "__QWEN_TTS_BG_POLL__:"
+BG_STOP_MARKER = "__QWEN_TTS_BG_STOP__:"
 
 ALL_MARKERS = (
     PROBE_MARKER,
@@ -114,6 +126,9 @@ ALL_MARKERS = (
     LIST_VOICES_MARKER,
     RESULT_MARKER,
     BUNDLE_MARKER,
+    BG_LAUNCH_MARKER,
+    BG_POLL_MARKER,
+    BG_STOP_MARKER,
 )
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -526,7 +541,7 @@ class RunLogger:
         message: str,
         *,
         console: bool = False,
-        stream: TextIO = sys.stdout,
+        stream: TextIO | None = None,
     ) -> None:
         safe_msg = self._scrub(message)
         if self.enabled and self._fp is not None:
@@ -535,7 +550,7 @@ class RunLogger:
             buf = "".join(f"{ts} [{level:<5}] [{stage}] {line}\n" for line in lines)
             self._write_raw(buf)
         if console:
-            print(safe_msg, file=stream, flush=True)
+            print(safe_msg, file=(sys.stdout if stream is None else stream), flush=True)
 
     def info(self, stage: str, message: str, *, console: bool = True) -> None:
         self.log("INFO", stage, message, console=console)
@@ -588,6 +603,10 @@ class ColabRunner:
         exec_retry_delay: float = DEFAULT_EXEC_RETRY_DELAY,
         hang_grace_seconds: float = DEFAULT_HANG_GRACE_SECONDS,
         request_timeout: int = DEFAULT_COLAB_REQUEST_TIMEOUT,
+        poll_interval: float = DEFAULT_POLL_INTERVAL,
+        poll_max_failures: int = DEFAULT_POLL_MAX_FAILURES,
+        foreground_exec: bool = False,
+        bg_remote_root: str = BG_REMOTE_ROOT,
         filter_remote_noise: bool = True,
         dry_run: bool = False,
     ) -> None:
@@ -604,6 +623,10 @@ class ColabRunner:
         self.exec_retry_delay = max(0.0, exec_retry_delay)
         self.hang_grace_seconds = max(1.0, hang_grace_seconds)
         self.request_timeout = max(1, int(request_timeout))
+        self.poll_interval = max(0.5, float(poll_interval))
+        self.poll_max_failures = max(1, int(poll_max_failures))
+        self.foreground_exec = bool(foreground_exec)
+        self.bg_remote_root = bg_remote_root
         self.filter_remote_noise = filter_remote_noise
         self.dry_run = dry_run
         self.session_active = False
@@ -655,6 +678,9 @@ class ColabRunner:
             return None
 
         collapsed = re.sub(r"\s+", " ", clean)
+        if LOCAL_TIMEOUT_TAG in clean or "LocalTimeoutError:" in collapsed:
+            return "本地等待超时 (Colab 内核繁忙或代理无响应)"
+
         if "appears to be lost (404/401)" in collapsed or re.search(
             r"\b(?:401|403|404)\s+(?:Client Error|Unauthorized|Forbidden|Not Found)\b",
             collapsed,
@@ -766,6 +792,8 @@ class ColabRunner:
         capture: bool = False,
         check: bool = True,
         hang_watchdog: bool = False,
+        local_timeout: float | None = None,
+        quiet_debug: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         cmd = [self.colab_bin, *args]
         cmd_str = format_cmd(cmd)
@@ -773,16 +801,22 @@ class ColabRunner:
             self.logger.info(stage, f"[DRY-RUN] {cmd_str}")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        self.logger.debug(stage, f"CMD_START capture={capture} request_timeout={self.request_timeout}s cmd={cmd_str}")
+        timeout_desc = f" local_timeout={local_timeout:g}s" if (local_timeout is not None and local_timeout > 0) else ""
+        start_log = f"CMD_START capture={capture} request_timeout={self.request_timeout}s{timeout_desc} cmd={cmd_str}"
+        if not quiet_debug:
+            self.logger.debug(stage, start_log)
         sub_env = self._subprocess_env()
         t0 = time.monotonic()
-        if capture and not hang_watchdog:
+        if capture and not hang_watchdog and not (local_timeout is not None and local_timeout > 0):
             proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, check=False, env=sub_env)
             elapsed = time.monotonic() - t0
-            self.logger.debug(stage, f"CMD_END rc={proc.returncode} elapsed={elapsed:.2f}s")
-            if proc.stdout:
+            if not quiet_debug or proc.returncode != 0:
+                if quiet_debug:
+                    self.logger.debug(stage, start_log)
+                self.logger.debug(stage, f"CMD_END rc={proc.returncode} elapsed={elapsed:.2f}s")
+            if proc.stdout and (not quiet_debug or proc.returncode != 0):
                 self.logger.debug(stage, f"CMD_STDOUT:\n{proc.stdout.rstrip()}")
-            if proc.stderr:
+            if proc.stderr and (not quiet_debug or proc.returncode != 0):
                 self.logger.debug(stage, f"CMD_STDERR:\n{proc.stderr.rstrip()}")
             if check and proc.returncode != 0:
                 detail = self._extract_concise_error(f"{proc.stdout}\n{proc.stderr}")
@@ -799,20 +833,13 @@ class ColabRunner:
             env=sub_env,
         )
         assert proc_stream.stdout is not None
-        if stdin_text is not None and proc_stream.stdin is not None:
-            try:
-                proc_stream.stdin.write(stdin_text)
-            except BrokenPipeError:
-                pass
-            finally:
-                try:
-                    proc_stream.stdin.close()
-                except OSError:
-                    pass
 
         lines: list[str] = []
         noise_filter = RemoteNoiseFilter(enabled=(not capture and self.filter_remote_noise))
         hang_timer: threading.Timer | None = None
+        timeout_timer: threading.Timer | None = None
+        timed_out = threading.Event()
+        stdin_thread: threading.Thread | None = None
 
         def _kill_if_hung() -> None:
             if proc_stream.poll() is None:
@@ -821,6 +848,36 @@ class ColabRunner:
                     f"⚠️ 检测到 colab 子进程在 Connection was lost 后挂起超过 {self.hang_grace_seconds:g}s，自动终止残留进程...",
                 )
                 self._terminate_process(proc_stream)
+
+        def _kill_if_timed_out() -> None:
+            if proc_stream.poll() is None:
+                timed_out.set()
+                self.logger.warn(
+                    stage,
+                    f"⏱️ 命令超过本地超时上限 ({local_timeout:g}s) 仍无完成响应，正在终止当前 colab 子进程...",
+                )
+                self._terminate_process(proc_stream)
+
+        if local_timeout is not None and local_timeout > 0:
+            timeout_timer = threading.Timer(local_timeout, _kill_if_timed_out)
+            timeout_timer.daemon = True
+            timeout_timer.start()
+
+        if stdin_text is not None and proc_stream.stdin is not None:
+            def _feed_stdin() -> None:
+                assert proc_stream.stdin is not None
+                try:
+                    proc_stream.stdin.write(stdin_text)
+                except (BrokenPipeError, OSError):
+                    pass
+                finally:
+                    try:
+                        proc_stream.stdin.close()
+                    except OSError:
+                        pass
+
+            stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+            stdin_thread.start()
 
         try:
             for line in proc_stream.stdout:
@@ -838,13 +895,25 @@ class ColabRunner:
         finally:
             if hang_timer is not None:
                 hang_timer.cancel()
+            if timeout_timer is not None:
+                timeout_timer.cancel()
             if proc_stream.poll() is None:
                 self._terminate_process(proc_stream)
+            if stdin_thread is not None:
+                stdin_thread.join(timeout=1.0)
+
+        if timed_out.is_set():
+            returncode = 124
+            lines.append(f"\n{LOCAL_TIMEOUT_TAG} colab command exceeded {local_timeout:g}s\n")
 
         elapsed = time.monotonic() - t0
         combined = "".join(lines)
-        self.logger.debug(stage, f"CMD_END rc={returncode} elapsed={elapsed:.2f}s lines={len(lines)}")
-        if capture and combined.strip() and (returncode != 0 or self._detect_ipython_exception(combined) is not None):
+        has_issue = returncode != 0 or self._detect_ipython_exception(combined) is not None
+        if not quiet_debug or has_issue:
+            if quiet_debug:
+                self.logger.debug(stage, start_log)
+            self.logger.debug(stage, f"CMD_END rc={returncode} elapsed={elapsed:.2f}s lines={len(lines)}")
+        if capture and combined.strip() and has_issue:
             self.logger.debug(stage, f"CMD_OUTPUT:\n{ANSI_ESCAPE_RE.sub('', combined).rstrip()}")
         if check and returncode != 0:
             detail = self._extract_concise_error(combined)
@@ -860,11 +929,18 @@ class ColabRunner:
         capture: bool = False,
         check: bool = True,
         retry_on_disconnect: bool = True,
+        local_timeout: float | None = None,
+        quiet_debug: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         max_attempts = self.exec_retries if (retry_on_disconnect and not self.dry_run) else 1
         last_res: subprocess.CompletedProcess[str] | None = None
 
         for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                self.logger.info(
+                    stage,
+                    f"🔄 正在发起第 {attempt}/{max_attempts} 次重连重试...",
+                )
             t0 = time.monotonic()
             res = self._run_stream(
                 args,
@@ -873,6 +949,8 @@ class ColabRunner:
                 capture=capture,
                 check=False,
                 hang_watchdog=True,
+                local_timeout=local_timeout,
+                quiet_debug=(quiet_debug and attempt == 1),
             )
             last_res = res
             combined = f"{res.stdout}\n{res.stderr}"
@@ -927,10 +1005,15 @@ class ColabRunner:
         capture: bool = True,
         check: bool = True,
         retry_on_disconnect: bool = True,
+        local_timeout: float | None = None,
+        quiet_debug: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         args = ["exec", "-s", self.session, "--timeout", str(timeout)]
         for k, v in (env_vars or {}).items():
             args.extend(["--env", f"{k}={v}"])
+        effective_local_timeout = local_timeout
+        if effective_local_timeout is None and timeout > 0:
+            effective_local_timeout = float(timeout) + max(15.0, float(self.request_timeout))
         return self._run_exec_with_retry(
             args,
             stage=stage,
@@ -938,7 +1021,746 @@ class ColabRunner:
             capture=capture,
             check=check,
             retry_on_disconnect=retry_on_disconnect,
+            local_timeout=effective_local_timeout,
+            quiet_debug=quiet_debug,
         )
+
+    @staticmethod
+    def _build_bg_launch_code(
+        *,
+        bg_remote_root: str,
+        slot_name: str,
+        launch_id: str,
+        fingerprint: str,
+        stage: str,
+        script_name: str,
+        script_z64: str,
+        env_z64: str,
+    ) -> str:
+        wrapper_src = (
+            "import json, os, signal, subprocess, sys, time\n"
+            "from pathlib import Path\n"
+            "\n"
+            "run_dir = Path(sys.argv[1])\n"
+            "work_cwd = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else os.getcwd()\n"
+            "script_path = run_dir / 'script.py'\n"
+            "log_path = run_dir / 'output.log'\n"
+            "exit_path = run_dir / 'exit_code.json'\n"
+            "child_pid_path = run_dir / 'child.pid'\n"
+            "\n"
+            "child_ref = [None]\n"
+            "terminated = [False]\n"
+            "\n"
+            "def _on_term(signum, frame):\n"
+            "    terminated[0] = True\n"
+            "    p = child_ref[0]\n"
+            "    if p is not None and p.poll() is None:\n"
+            "        try:\n"
+            "            p.terminate()\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "\n"
+            "signal.signal(signal.SIGTERM, _on_term)\n"
+            "\n"
+            "rc = 1\n"
+            "child_pid = 0\n"
+            "try:\n"
+            "    with log_path.open('ab', buffering=0) as log_fp:\n"
+            "        proc = subprocess.Popen(\n"
+            "            [sys.executable, '-u', str(script_path)],\n"
+            "            stdin=subprocess.DEVNULL,\n"
+            "            stdout=log_fp,\n"
+            "            stderr=subprocess.STDOUT,\n"
+            "            cwd=work_cwd,\n"
+            "            env=os.environ.copy(),\n"
+            "        )\n"
+            "        child_ref[0] = proc\n"
+            "        child_pid = proc.pid\n"
+            "        try:\n"
+            "            child_pid_path.write_text(str(child_pid), encoding='utf-8')\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "        rc = proc.wait()\n"
+            "except BaseException as exc:\n"
+            "    try:\n"
+            "        with log_path.open('a', encoding='utf-8') as err_fp:\n"
+            "            err_fp.write(f'\\n[qwen3_tts_bg_wrapper] fatal error: {type(exc).__name__}: {exc}\\n')\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "    rc = 1\n"
+            "finally:\n"
+            "    payload = {\n"
+            "        'returncode': int(rc),\n"
+            "        'child_pid': int(child_pid),\n"
+            "        'wrapper_pid': os.getpid(),\n"
+            "        'terminated': bool(terminated[0]),\n"
+            "        'finished_at': time.time(),\n"
+            "    }\n"
+            "    tmp = exit_path.with_suffix('.json.tmp')\n"
+            "    try:\n"
+            "        tmp.write_text(json.dumps(payload), encoding='utf-8')\n"
+            "        tmp.replace(exit_path)\n"
+            "    except OSError:\n"
+            "        pass\n"
+        )
+        return (
+            "def _qwen3_tts_bg_launch():\n"
+            "    import base64, json, os, shutil, signal, subprocess, sys, time, zlib\n"
+            "    from pathlib import Path\n"
+            "\n"
+            f"    bg_root = Path({bg_remote_root!r})\n"
+            f"    slot_dir = bg_root / {slot_name!r}\n"
+            "    runs_dir = slot_dir / 'runs'\n"
+            "    meta_path = slot_dir / 'meta.json'\n"
+            f"    launch_id = {launch_id!r}\n"
+            f"    fingerprint = {fingerprint!r}\n"
+            f"    stage = {stage!r}\n"
+            f"    script_name = {script_name!r}\n"
+            f"    script_z64 = {script_z64!r}\n"
+            f"    env_z64 = {env_z64!r}\n"
+            f"    wrapper_src = {wrapper_src!r}\n"
+            "\n"
+            "    def _is_alive(pid, token=''):\n"
+            "        if not pid or pid <= 0:\n"
+            "            return False\n"
+            "        try:\n"
+            "            os.kill(pid, 0)\n"
+            "        except ProcessLookupError:\n"
+            "            return False\n"
+            "        except PermissionError:\n"
+            "            return True\n"
+            "        except OSError:\n"
+            "            return False\n"
+            "        try:\n"
+            "            st = Path(f'/proc/{pid}/status').read_text(encoding='utf-8', errors='ignore')\n"
+            "            for ln in st.splitlines():\n"
+            "                if ln.startswith('State:'):\n"
+            "                    if ln.split(':', 1)[1].strip()[:1] in ('Z', 'X'):\n"
+            "                        return False\n"
+            "                    break\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "        if token:\n"
+            "            try:\n"
+            "                cmd = Path(f'/proc/{pid}/cmdline').read_bytes().decode('utf-8', errors='ignore')\n"
+            "                if token not in cmd:\n"
+            "                    return False\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "        return True\n"
+            "\n"
+            "    def _stop_pgid(pid, pgid, token, grace=5.0):\n"
+            "        if not _is_alive(pid, token):\n"
+            "            return False\n"
+            "        for sig in (signal.SIGTERM, signal.SIGKILL):\n"
+            "            try:\n"
+            "                if pgid and pgid > 0:\n"
+            "                    os.killpg(pgid, sig)\n"
+            "                else:\n"
+            "                    os.kill(pid, sig)\n"
+            "            except ProcessLookupError:\n"
+            "                return True\n"
+            "            except OSError:\n"
+            "                try:\n"
+            "                    os.kill(pid, sig)\n"
+            "                except OSError:\n"
+            "                    pass\n"
+            "            deadline = time.monotonic() + (grace if sig == signal.SIGTERM else 1.5)\n"
+            "            while time.monotonic() < deadline:\n"
+            "                if not _is_alive(pid, token):\n"
+            "                    return True\n"
+            "                time.sleep(0.15)\n"
+            "        return not _is_alive(pid, token)\n"
+            "\n"
+            "    def _reattach_offset(lp, tail_bytes=8192):\n"
+            "        if not lp.is_file():\n"
+            "            return 0, 0\n"
+            "        sz = lp.stat().st_size\n"
+            "        if sz <= tail_bytes * 2:\n"
+            "            return 0, sz\n"
+            "        start = max(0, sz - tail_bytes)\n"
+            "        with lp.open('rb') as fp:\n"
+            "            fp.seek(start)\n"
+            "            buf = fp.read(min(4096, sz - start))\n"
+            "        nl = buf.find(b'\\n')\n"
+            "        if nl != -1 and start + nl + 1 < sz:\n"
+            "            return start + nl + 1, sz\n"
+            "        return start, sz\n"
+            "\n"
+            "    work_cwd = '/content'\n"
+            "    try:\n"
+            "        os.makedirs(work_cwd, exist_ok=True)\n"
+            "    except OSError:\n"
+            "        work_cwd = os.getcwd()\n"
+            "    runs_dir.mkdir(parents=True, exist_ok=True)\n"
+            "    existing = None\n"
+            "    if meta_path.is_file():\n"
+            "        try:\n"
+            "            existing = json.loads(meta_path.read_text(encoding='utf-8'))\n"
+            "        except Exception:\n"
+            "            existing = None\n"
+            "\n"
+            "    stopped_prev_pid = 0\n"
+            "    if isinstance(existing, dict):\n"
+            "        ex_lid = str(existing.get('launch_id', ''))\n"
+            "        ex_fp = str(existing.get('fingerprint', ''))\n"
+            "        ex_pid = int(existing.get('pid', 0) or 0)\n"
+            "        ex_pgid = int(existing.get('pgid', ex_pid) or ex_pid)\n"
+            "        ex_run_dir = Path(str(existing.get('run_dir', '')))\n"
+            "        ex_log = ex_run_dir / 'output.log'\n"
+            "        ex_exit = ex_run_dir / 'exit_code.json'\n"
+            "        ex_alive = _is_alive(ex_pid, ex_lid) and not ex_exit.is_file()\n"
+            "        if ex_lid == launch_id and ex_run_dir.is_dir():\n"
+            "            sz = ex_log.stat().st_size if ex_log.is_file() else 0\n"
+            "            out = {\n"
+            "                'action': 'attached_same_launch',\n"
+            "                'launch_id': ex_lid,\n"
+            "                'pid': ex_pid,\n"
+            "                'pgid': ex_pgid,\n"
+            "                'run_dir': str(ex_run_dir),\n"
+            "                'start_offset': 0,\n"
+            "                'log_size': sz,\n"
+            "                'stopped_prev_pid': 0,\n"
+            "            }\n"
+            f"            print({BG_LAUNCH_MARKER!r} + json.dumps(out, ensure_ascii=False), flush=True)\n"
+            "            return\n"
+            "        if ex_fp == fingerprint and ex_alive and ex_run_dir.is_dir():\n"
+            "            start_off, sz = _reattach_offset(ex_log)\n"
+            "            out = {\n"
+            "                'action': 'reattached',\n"
+            "                'launch_id': ex_lid,\n"
+            "                'pid': ex_pid,\n"
+            "                'pgid': ex_pgid,\n"
+            "                'run_dir': str(ex_run_dir),\n"
+            "                'start_offset': start_off,\n"
+            "                'log_size': sz,\n"
+            "                'stopped_prev_pid': 0,\n"
+            "            }\n"
+            f"            print({BG_LAUNCH_MARKER!r} + json.dumps(out, ensure_ascii=False), flush=True)\n"
+            "            return\n"
+            "        if ex_alive:\n"
+            "            _stop_pgid(ex_pid, ex_pgid, ex_lid, grace=5.0)\n"
+            "            stopped_prev_pid = ex_pid\n"
+            "\n"
+            "    run_dir = runs_dir / launch_id\n"
+            "    run_dir.mkdir(parents=True, exist_ok=True)\n"
+            "    script_path = run_dir / 'script.py'\n"
+            "    wrapper_path = run_dir / 'wrapper.py'\n"
+            "    log_path = run_dir / 'output.log'\n"
+            "    exit_path = run_dir / 'exit_code.json'\n"
+            "    script_path.write_bytes(zlib.decompress(base64.b64decode(script_z64)))\n"
+            "    wrapper_path.write_text(wrapper_src, encoding='utf-8')\n"
+            "    log_path.touch(exist_ok=True)\n"
+            "\n"
+            "    extra_env = json.loads(zlib.decompress(base64.b64decode(env_z64)).decode('utf-8'))\n"
+            "    child_env = os.environ.copy()\n"
+            "    for k, v in extra_env.items():\n"
+            "        child_env[str(k)] = str(v)\n"
+            "    child_env['PYTHONUNBUFFERED'] = '1'\n"
+            "    child_env.setdefault('PYTHONIOENCODING', 'utf-8')\n"
+            "\n"
+            "    spawner_code = (\n"
+            "        'import os, subprocess, sys\\n'\n"
+            "        'p = subprocess.Popen([sys.executable, \"-u\", sys.argv[1], sys.argv[2], sys.argv[3]], '\n"
+            "        'stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, '\n"
+            "        'cwd=sys.argv[3], env=os.environ.copy(), start_new_session=True, close_fds=True)\\n'\n"
+            "        'print(p.pid, flush=True)\\n'\n"
+            "    )\n"
+            "    sp = subprocess.run(\n"
+            "        [sys.executable, '-c', spawner_code, str(wrapper_path), str(run_dir), work_cwd],\n"
+            "        capture_output=True,\n"
+            "        text=True,\n"
+            "        env=child_env,\n"
+            "        check=True,\n"
+            "    )\n"
+            "    wrapper_pid = int(sp.stdout.strip().splitlines()[-1])\n"
+            "    meta = {\n"
+            "        'launch_id': launch_id,\n"
+            "        'fingerprint': fingerprint,\n"
+            "        'stage': stage,\n"
+            "        'script_name': script_name,\n"
+            "        'pid': wrapper_pid,\n"
+            "        'pgid': wrapper_pid,\n"
+            "        'run_dir': str(run_dir),\n"
+            "        'log_path': str(log_path),\n"
+            "        'exit_path': str(exit_path),\n"
+            "        'started_at': time.time(),\n"
+            "    }\n"
+            "    tmp_meta = meta_path.with_suffix('.json.tmp')\n"
+            "    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding='utf-8')\n"
+            "    tmp_meta.replace(meta_path)\n"
+            "\n"
+            "    try:\n"
+            "        old_runs = sorted(\n"
+            "            [d for d in runs_dir.iterdir() if d.is_dir() and d.name != launch_id],\n"
+            "            key=lambda d: d.stat().st_mtime,\n"
+            "            reverse=True,\n"
+            "        )\n"
+            "        for stale in old_runs[5:]:\n"
+            "            shutil.rmtree(stale, ignore_errors=True)\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "\n"
+            "    out = {\n"
+            "        'action': 'started',\n"
+            "        'launch_id': launch_id,\n"
+            "        'pid': wrapper_pid,\n"
+            "        'pgid': wrapper_pid,\n"
+            "        'run_dir': str(run_dir),\n"
+            "        'start_offset': 0,\n"
+            "        'log_size': 0,\n"
+            "        'stopped_prev_pid': stopped_prev_pid,\n"
+            "    }\n"
+            f"    print({BG_LAUNCH_MARKER!r} + json.dumps(out, ensure_ascii=False), flush=True)\n"
+            "\n"
+            "_qwen3_tts_bg_launch()\n"
+        )
+
+    @staticmethod
+    def _build_bg_poll_code(
+        *,
+        run_dir: str,
+        pid: int,
+        launch_id: str,
+        offset: int,
+        max_bytes: int = BG_POLL_MAX_CHUNK_BYTES,
+    ) -> str:
+        return (
+            "def _qwen3_tts_bg_poll():\n"
+            "    import base64, json, os, time\n"
+            "    from pathlib import Path\n"
+            "\n"
+            f"    run_dir = Path({run_dir!r})\n"
+            "    log_path = run_dir / 'output.log'\n"
+            "    exit_path = run_dir / 'exit_code.json'\n"
+            f"    pid = {int(pid)!r}\n"
+            f"    token = {launch_id!r}\n"
+            f"    offset = {int(offset)!r}\n"
+            f"    max_bytes = {int(max_bytes)!r}\n"
+            "\n"
+            "    def _is_alive(p, tok):\n"
+            "        if not p or p <= 0:\n"
+            "            return False\n"
+            "        try:\n"
+            "            os.kill(p, 0)\n"
+            "        except ProcessLookupError:\n"
+            "            return False\n"
+            "        except PermissionError:\n"
+            "            return True\n"
+            "        except OSError:\n"
+            "            return False\n"
+            "        try:\n"
+            "            st = Path(f'/proc/{p}/status').read_text(encoding='utf-8', errors='ignore')\n"
+            "            for ln in st.splitlines():\n"
+            "                if ln.startswith('State:'):\n"
+            "                    if ln.split(':', 1)[1].strip()[:1] in ('Z', 'X'):\n"
+            "                        return False\n"
+            "                    break\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "        if tok:\n"
+            "            try:\n"
+            "                cmd = Path(f'/proc/{p}/cmdline').read_bytes().decode('utf-8', errors='ignore')\n"
+            "                if tok not in cmd:\n"
+            "                    return False\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "        return True\n"
+            "\n"
+            "    def _read_exit():\n"
+            "        if not exit_path.is_file():\n"
+            "            return None\n"
+            "        try:\n"
+            "            return json.loads(exit_path.read_text(encoding='utf-8'))\n"
+            "        except Exception:\n"
+            "            return None\n"
+            "\n"
+            "    exit_info = _read_exit()\n"
+            "    alive = (exit_info is None) and _is_alive(pid, token)\n"
+            "    if not alive and exit_info is None:\n"
+            "        time.sleep(0.15)\n"
+            "        exit_info = _read_exit()\n"
+            "\n"
+            "    raw = b''\n"
+            "    size = 0\n"
+            "    new_offset = offset\n"
+            "    if log_path.is_file():\n"
+            "        size = log_path.stat().st_size\n"
+            "        if offset < 0 or offset > size:\n"
+            "            offset = size\n"
+            "        with log_path.open('rb') as fp:\n"
+            "            fp.seek(offset)\n"
+            "            raw = fp.read(max_bytes)\n"
+            "        new_offset = offset + len(raw)\n"
+            "\n"
+            "    has_more = size > new_offset\n"
+            "    finished = (exit_info is not None) or (not alive)\n"
+            "    out = {\n"
+            "        'alive': alive,\n"
+            "        'finished': finished,\n"
+            "        'returncode': exit_info.get('returncode') if isinstance(exit_info, dict) else None,\n"
+            "        'abnormal_exit': finished and (exit_info is None),\n"
+            "        'offset': new_offset,\n"
+            "        'log_size': size,\n"
+            "        'has_more': has_more,\n"
+            "        'chunk_b64': base64.b64encode(raw).decode('ascii'),\n"
+            "    }\n"
+            f"    print({BG_POLL_MARKER!r} + json.dumps(out, ensure_ascii=False), flush=True)\n"
+            "\n"
+            "_qwen3_tts_bg_poll()\n"
+        )
+
+    def _stop_remote_bg_task(
+        self,
+        *,
+        stage: str,
+        pid: int,
+        pgid: int,
+        launch_id: str,
+    ) -> None:
+        stop_code = (
+            "def _qwen3_tts_bg_stop():\n"
+            "    import json, os, signal, time\n"
+            "    from pathlib import Path\n"
+            f"    pid = {int(pid)!r}\n"
+            f"    pgid = {int(pgid)!r}\n"
+            f"    token = {launch_id!r}\n"
+            "    def _is_alive(p, tok):\n"
+            "        if not p or p <= 0:\n"
+            "            return False\n"
+            "        try:\n"
+            "            os.kill(p, 0)\n"
+            "        except ProcessLookupError:\n"
+            "            return False\n"
+            "        except PermissionError:\n"
+            "            return True\n"
+            "        except OSError:\n"
+            "            return False\n"
+            "        try:\n"
+            "            st = Path(f'/proc/{p}/status').read_text(encoding='utf-8', errors='ignore')\n"
+            "            for ln in st.splitlines():\n"
+            "                if ln.startswith('State:') and ln.split(':', 1)[1].strip()[:1] in ('Z', 'X'):\n"
+            "                    return False\n"
+            "        except OSError:\n"
+            "            pass\n"
+            "        if tok:\n"
+            "            try:\n"
+            "                cmd = Path(f'/proc/{p}/cmdline').read_bytes().decode('utf-8', errors='ignore')\n"
+            "                if tok not in cmd:\n"
+            "                    return False\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "        return True\n"
+            "    if not _is_alive(pid, token):\n"
+            f"        print({BG_STOP_MARKER!r} + json.dumps({{'status': 'already_exited'}}), flush=True)\n"
+            "        return\n"
+            "    for sig, grace in ((signal.SIGTERM, 4.0), (signal.SIGKILL, 1.5)):\n"
+            "        try:\n"
+            "            os.killpg(pgid, sig) if pgid > 0 else os.kill(pid, sig)\n"
+            "        except ProcessLookupError:\n"
+            "            break\n"
+            "        except OSError:\n"
+            "            try:\n"
+            "                os.kill(pid, sig)\n"
+            "            except OSError:\n"
+            "                pass\n"
+            "        deadline = time.monotonic() + grace\n"
+            "        while time.monotonic() < deadline:\n"
+            "            if not _is_alive(pid, token):\n"
+            "                break\n"
+            "            time.sleep(0.15)\n"
+            "        if not _is_alive(pid, token):\n"
+            "            break\n"
+            "    still_alive = _is_alive(pid, token)\n"
+            f"    print({BG_STOP_MARKER!r} + json.dumps({{'status': 'alive' if still_alive else 'stopped'}}), flush=True)\n"
+            "\n"
+            "_qwen3_tts_bg_stop()\n"
+        )
+        res = self.exec_code(
+            stop_code,
+            stage=f"{stage}_STOP",
+            timeout=15,
+            local_timeout=20.0,
+            capture=True,
+            check=False,
+            retry_on_disconnect=False,
+        )
+        info = extract_marker_json(f"{res.stdout}\n{res.stderr}", BG_STOP_MARKER)
+        if info and info.get("status") == "stopped":
+            self.logger.info(stage, f"✅ 云端后台任务 [{stage}] (PID={pid}) 已停止。")
+        elif info and info.get("status") == "already_exited":
+            self.logger.info(stage, f"ℹ️ 云端后台任务 [{stage}] (PID={pid}) 已结束。")
+        else:
+            self.logger.warn(stage, f"⚠️ 未能确认云端后台任务 [{stage}] (PID={pid}) 的停止状态。")
+
+    def _exec_file_detached(
+        self,
+        script_path: Path,
+        *,
+        stage: str,
+        env_vars: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        """将长耗时脚本作为云端独立后台进程运行，本地通过短轮询增量拉取日志并自动抗断连。"""
+        cmd_repr = [self.colab_bin, "exec", "-s", self.session, "--detached", "-f", str(script_path)]
+        if self.dry_run:
+            redacted = redact_env_dict(env_vars or {})
+            self.logger.info(
+                stage,
+                f"[DRY-RUN] 以云端独立后台模式执行 {script_path.name} "
+                f"(session={self.session}, poll={self.poll_interval:g}s, env_keys={list(redacted.keys())})",
+            )
+            return subprocess.CompletedProcess(cmd_repr, 0, "", "")
+
+        t0 = time.monotonic()
+        script_bytes = script_path.read_bytes()
+        script_sha = hashlib.sha256(script_bytes).hexdigest()
+        script_z64 = base64.b64encode(zlib.compress(script_bytes, level=6)).decode("ascii")
+        env_dict = dict(env_vars or {})
+        env_z64 = base64.b64encode(
+            zlib.compress(json.dumps(env_dict, ensure_ascii=False).encode("utf-8"), level=6)
+        ).decode("ascii")
+        fingerprint_src = json.dumps(
+            {
+                "stage": stage,
+                "script_name": script_path.name,
+                "script_sha": script_sha,
+                "env": sorted(env_dict.items()),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+        fingerprint = hashlib.sha256(fingerprint_src).hexdigest()[:20]
+        slot_name = sanitize_log_token(stage.lower(), max_len=24)
+        launch_id = f"{slot_name}_{int(time.time())}_{os.getpid()}_{fingerprint[:8]}"
+
+        launch_code = self._build_bg_launch_code(
+            bg_remote_root=self.bg_remote_root,
+            slot_name=slot_name,
+            launch_id=launch_id,
+            fingerprint=fingerprint,
+            stage=stage,
+            script_name=script_path.name,
+            script_z64=script_z64,
+            env_z64=env_z64,
+        )
+        launch_res = self.exec_code(
+            launch_code,
+            stage=f"{stage}_LAUNCH",
+            timeout=30,
+            local_timeout=max(45.0, float(self.request_timeout) + 15.0),
+            capture=True,
+            check=True,
+            retry_on_disconnect=True,
+        )
+        launch_info = extract_marker_json(f"{launch_res.stdout}\n{launch_res.stderr}", BG_LAUNCH_MARKER)
+        if not launch_info or not launch_info.get("run_dir"):
+            raise PipelineError(
+                f"无法解析云端后台任务启动状态 [{stage}]: {self._extract_concise_error(launch_res.stdout)}"
+            )
+
+        action = str(launch_info.get("action", "started"))
+        active_launch_id = str(launch_info.get("launch_id", launch_id))
+        active_run_dir = str(launch_info["run_dir"])
+        wrapper_pid = int(launch_info.get("pid", 0) or 0)
+        wrapper_pgid = int(launch_info.get("pgid", wrapper_pid) or wrapper_pid)
+        offset = int(launch_info.get("start_offset", 0) or 0)
+        stopped_prev_pid = int(launch_info.get("stopped_prev_pid", 0) or 0)
+
+        if stopped_prev_pid > 0:
+            self.logger.info(
+                stage,
+                f"🧹 检测到云端存在旧配置残留后台任务 (PID={stopped_prev_pid})，已自动终止释放资源。",
+            )
+        if action == "reattached":
+            skip_desc = f"（略过历史 {format_bytes(offset)}，展示最近输出）" if offset > 0 else ""
+            self.logger.info(
+                stage,
+                f"🔗 检测到云端已有同任务后台进程正在运行 (PID={wrapper_pid})，已无缝接管日志流{skip_desc}...",
+            )
+        elif action == "attached_same_launch":
+            self.logger.info(
+                stage,
+                f"🔗 已接管刚刚启动的云端后台任务 (PID={wrapper_pid})，开始增量同步日志...",
+            )
+        else:
+            self.logger.info(
+                stage,
+                f"🛰️ 已在 Colab 启动独立后台任务 [{stage}] (PID={wrapper_pid})，开始增量同步日志（WebSocket 瞬断将自动无感重连）...",
+            )
+
+        all_lines: list[str] = []
+        noise_filter = RemoteNoiseFilter(enabled=self.filter_remote_noise)
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        pending_line = ""
+
+        def _emit_text(text: str, *, flush_partial: bool = False) -> None:
+            nonlocal pending_line
+            if text:
+                normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+                pending_line += normalized
+            if "\n" in pending_line:
+                parts = pending_line.split("\n")
+                pending_line = parts[-1]
+                for segment in parts[:-1]:
+                    line = segment + "\n"
+                    all_lines.append(line)
+                    if not noise_filter.should_suppress(line):
+                        self.logger.remote_line(stage, line)
+                        if not line.startswith(ALL_MARKERS):
+                            print(line, end="", flush=True)
+            if flush_partial and pending_line:
+                line = pending_line + "\n"
+                pending_line = ""
+                all_lines.append(line)
+                if not noise_filter.should_suppress(line):
+                    self.logger.remote_line(stage, line)
+                    if not line.startswith(ALL_MARKERS):
+                        print(line, end="", flush=True)
+
+        consecutive_failures = 0
+        disconnect_started_at: float | None = None
+        poll_count = 0
+        has_more = False
+        poll_local_timeout = max(35.0, float(self.request_timeout) + 10.0)
+
+        try:
+            while True:
+                if poll_count > 0 and not has_more:
+                    sleep_s = min(1.5, self.poll_interval) if poll_count == 1 else self.poll_interval
+                    if sleep_s > 0:
+                        time.sleep(sleep_s)
+
+                poll_count += 1
+                poll_t0 = time.monotonic()
+                poll_code = self._build_bg_poll_code(
+                    run_dir=active_run_dir,
+                    pid=wrapper_pid,
+                    launch_id=active_launch_id,
+                    offset=offset,
+                )
+                res = self.exec_code(
+                    poll_code,
+                    stage=f"{stage}_POLL",
+                    timeout=20,
+                    local_timeout=poll_local_timeout,
+                    capture=True,
+                    check=False,
+                    retry_on_disconnect=False,
+                    quiet_debug=(consecutive_failures == 0),
+                )
+                combined = f"{res.stdout}\n{res.stderr}"
+                poll_info = extract_marker_json(combined, BG_POLL_MARKER) if res.returncode == 0 else None
+
+                if res.returncode == 0 and poll_info is not None:
+                    if consecutive_failures > 0:
+                        down_s = time.monotonic() - (disconnect_started_at or poll_t0)
+                        self.logger.info(
+                            stage,
+                            f"✅ 已重新连上云端后台任务（累计中断 {down_s:.1f}s），继续同步实时日志。",
+                        )
+                        consecutive_failures = 0
+                        disconnect_started_at = None
+
+                    chunk_b64 = str(poll_info.get("chunk_b64") or "")
+                    if chunk_b64:
+                        raw_bytes = base64.b64decode(chunk_b64)
+                        if raw_bytes:
+                            _emit_text(decoder.decode(raw_bytes, final=False))
+                    offset = int(poll_info.get("offset", offset))
+                    has_more = bool(poll_info.get("has_more"))
+
+                    if poll_info.get("finished") and not has_more:
+                        _emit_text(decoder.decode(b"", final=True), flush_partial=True)
+                        elapsed = time.monotonic() - t0
+                        rc_val = poll_info.get("returncode")
+                        if poll_info.get("abnormal_exit") or rc_val is None:
+                            self.logger.debug(
+                                stage,
+                                f"BG_END abnormal=True elapsed={elapsed:.2f}s polls={poll_count} lines={len(all_lines)}",
+                            )
+                            raise PipelineError(
+                                f"云端后台任务 [{stage}] 异常退出（未写入退出码，可能触发内存 OOM 或被系统终止）。"
+                            )
+                        returncode = int(rc_val)
+                        self.logger.debug(
+                            stage,
+                            f"BG_END rc={returncode} elapsed={elapsed:.2f}s polls={poll_count} lines={len(all_lines)}",
+                        )
+                        combined_out = "".join(all_lines)
+                        if returncode != 0:
+                            detail = self._extract_concise_error(combined_out)
+                            raise PipelineError(
+                                f"远程后台任务失败 [{stage}] (exit={returncode}, 耗时 {elapsed:.1f}s): "
+                                f"{script_path.name}\n{detail}"
+                            )
+                        return subprocess.CompletedProcess(cmd_repr, 0, combined_out, "")
+                    continue
+
+                # 轮询失败分类处理
+                if self._is_auth_error(combined):
+                    raise PipelineError(f"Colab CLI 认证异常:\n{self._extract_concise_error(combined)}")
+
+                transient_reason = self._classify_transient_exec_error(combined)
+                if transient_reason is None and res.returncode == 0 and poll_info is None:
+                    transient_reason = "后台状态响应缺失或截断"
+
+                if transient_reason is None:
+                    raise PipelineError(
+                        f"Colab 会话 `{self.session}` 在云端后台任务 [{stage}] 运行期间已断开或失效: "
+                        f"{self._extract_concise_error(combined)}\n"
+                        "已完成的章节 .m4a 与最新增量检查点已安全保存在 Google Drive，重新执行命令将自动新建会话并断点续传。"
+                    )
+
+                consecutive_failures += 1
+                if disconnect_started_at is None:
+                    disconnect_started_at = time.monotonic()
+                self.exec_disconnect_retries.append(
+                    {
+                        "stage": f"{stage}_POLL",
+                        "attempt": consecutive_failures,
+                        "elapsed_s": round(time.monotonic() - poll_t0, 2),
+                        "reason": transient_reason,
+                    }
+                )
+                if consecutive_failures >= self.poll_max_failures:
+                    raise PipelineError(
+                        f"云端后台任务 [{stage}] 进度拉取连续失败 {consecutive_failures} 次 ({transient_reason})。\n"
+                        "云端后台进程可能仍在继续执行，网络恢复后重新运行相同命令将自动重连并无缝接管日志。"
+                    )
+
+                base_delay = self.exec_retry_delay if self.exec_retry_delay > 0 else 1.0
+                delay = min(30.0, base_delay * consecutive_failures)
+                self.logger.warn(
+                    stage,
+                    f"⚠️ 检测到 Colab 通信瞬断/超时 [{transient_reason}] "
+                    f"(云端后台任务仍在运行，连续第 {consecutive_failures}/{self.poll_max_failures} 次)，"
+                    f"{delay:g}s 后自动重连拉取进度...",
+                )
+                time.sleep(delay)
+                self.logger.info(
+                    stage,
+                    f"🔄 正在发起第 {consecutive_failures + 1} 次重连拉取云端进度...",
+                )
+        except KeyboardInterrupt:
+            self.logger.warn(
+                stage,
+                f"\n🛑 收到中断信号，正在通知云端停止后台任务 [{stage}] (PID={wrapper_pid})...",
+            )
+            try:
+                self._stop_remote_bg_task(
+                    stage=stage,
+                    pid=wrapper_pid,
+                    pgid=wrapper_pgid,
+                    launch_id=active_launch_id,
+                )
+            except KeyboardInterrupt:
+                self.logger.warn(
+                    stage,
+                    "⚠️ 再次收到中断信号，已跳过等待云端停止确认（若未传 --stop，云端任务可能仍在后台运行）。",
+                )
+            except Exception as stop_exc:
+                self.logger.warn(stage, f"⚠️ 通知云端停止后台任务失败（不影响本地退出）: {stop_exc}")
+            raise
 
     def exec_file(
         self,
@@ -948,6 +1770,7 @@ class ColabRunner:
         timeout: int = 0,
         env_vars: dict[str, str] | None = None,
         retry_on_disconnect: bool = True,
+        detached: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         if not script_path.exists():
             raise PipelineError(f"找不到 Pipeline 脚本: {script_path}")
@@ -958,6 +1781,8 @@ class ColabRunner:
                 f"传递给 {script_path.name} 的环境变量",
                 redact_env_dict(env_vars),
             )
+        if detached and not self.foreground_exec:
+            return self._exec_file_detached(script_path, stage=stage, env_vars=env_vars)
         args = ["exec", "-s", self.session, "--timeout", str(timeout)]
         for k, v in (env_vars or {}).items():
             args.extend(["--env", f"{k}={v}"])
@@ -1127,7 +1952,13 @@ class ColabRunner:
 
     def stop_session(self) -> None:
         self.logger.info("SESSION", f"🛑 正在停止 Colab 会话 `{self.session}` 释放 GPU...")
-        self._run_stream(["stop", "-s", self.session], stage="SESSION_STOP", capture=False, check=False)
+        self._run_stream(
+            ["stop", "-s", self.session],
+            stage="SESSION_STOP",
+            capture=False,
+            check=False,
+            local_timeout=max(45.0, float(self.request_timeout) + 15.0),
+        )
         self.session_active = False
 
     def probe_session(self, drive_mount: str, env_state_file: str) -> dict[str, Any] | None:
@@ -1135,10 +1966,12 @@ class ColabRunner:
             self.logger.info("PROBE", f"[DRY-RUN] 探测会话 `{self.session}` 状态")
             return None
         probe_code = (
-            "import importlib.util, json, os, shutil, subprocess\n"
+            "import importlib, importlib.util, json, os, shutil, subprocess\n"
             "from pathlib import Path\n"
+            "importlib.invalidate_caches()\n"
             f"drive_mount = {drive_mount!r}\n"
             f"env_state = Path({env_state_file!r})\n"
+            f"bg_root = Path({self.bg_remote_root!r})\n"
             "gpu = ''\n"
             "try:\n"
             "    r = subprocess.run(['nvidia-smi', '--query-gpu=name', '--format=csv,noheader'], "
@@ -1147,6 +1980,26 @@ class ColabRunner:
             "        gpu = r.stdout.strip().splitlines()[0]\n"
             "except Exception:\n"
             "    pass\n"
+            "bg_tasks = []\n"
+            "if bg_root.is_dir():\n"
+            "    for slot_dir in sorted(bg_root.iterdir()):\n"
+            "        meta_p = slot_dir / 'meta.json'\n"
+            "        if not meta_p.is_file():\n"
+            "            continue\n"
+            "        try:\n"
+            "            meta = json.loads(meta_p.read_text(encoding='utf-8'))\n"
+            "            pid = int(meta.get('pid', 0) or 0)\n"
+            "            lid = str(meta.get('launch_id', ''))\n"
+            "            exit_p = Path(str(meta.get('exit_path', '')))\n"
+            "            if pid > 0 and not exit_p.is_file():\n"
+            "                os.kill(pid, 0)\n"
+            "                st = Path(f'/proc/{pid}/status').read_text(encoding='utf-8', errors='ignore')\n"
+            "                dead = any(ln.startswith('State:') and ln.split(':', 1)[1].strip()[:1] in ('Z', 'X') for ln in st.splitlines())\n"
+            "                cmd = Path(f'/proc/{pid}/cmdline').read_bytes().decode('utf-8', errors='ignore')\n"
+            "                if not dead and (not lid or lid in cmd):\n"
+            "                    bg_tasks.append({'stage': meta.get('stage', slot_dir.name), 'pid': pid, 'script': meta.get('script_name', '')})\n"
+            "        except Exception:\n"
+            "            pass\n"
             "info = {\n"
             "    'drive_mounted': os.path.ismount(drive_mount),\n"
             "    'qwen_tts_installed': importlib.util.find_spec('qwen_tts') is not None,\n"
@@ -1154,14 +2007,31 @@ class ColabRunner:
             "    'sox_installed': shutil.which('sox') is not None,\n"
             "    'env_state_ready': env_state.exists(),\n"
             "    'gpu': gpu,\n"
+            "    'active_bg_tasks': bg_tasks,\n"
             "}\n"
             f"print({PROBE_MARKER!r} + json.dumps(info, ensure_ascii=False), flush=True)\n"
         )
-        res = self.exec_code(probe_code, stage="PROBE", timeout=30, capture=True, check=False)
+        res = self.exec_code(
+            probe_code,
+            stage="PROBE",
+            timeout=30,
+            local_timeout=max(35.0, float(self.request_timeout) + 10.0),
+            capture=True,
+            check=False,
+        )
         if res.returncode != 0:
             err = f"{res.stdout}\n{res.stderr}".strip()
             if self._is_auth_error(err):
                 raise PipelineError(f"Colab CLI 认证异常:\n{err}")
+            transient_reason = self._classify_transient_exec_error(err)
+            if transient_reason is not None:
+                raise PipelineError(
+                    f"探测 Colab 会话 `{self.session}` 持续超时或通信异常（{transient_reason}）。\n"
+                    "可能原因：\n"
+                    "  1. 该会话的 Jupyter 内核正被先前的前台任务占用（在内核空闲前，新命令会被串行队列阻塞）；\n"
+                    "  2. Colab 代理或本地网络暂时不可达。\n"
+                    f"建议先确认云盘任务目录是否仍在推进；若需强制释放并重建会话，请执行: python3 {Path(__file__).name} -s {self.session} --stop"
+                )
             return None
         parsed = extract_marker_json(f"{res.stdout}\n{res.stderr}", PROBE_MARKER)
         if parsed is None:
@@ -1198,6 +2068,15 @@ def ensure_session_and_drive_ready(
             f"Drive={state['drive_mounted']}, QwenTTS={state['qwen_tts_installed']}, "
             f"ffmpeg={state['ffmpeg_installed']}, sox={state['sox_installed']})",
         )
+        active_bg = state.get("active_bg_tasks") or []
+        if active_bg:
+            bg_desc = ", ".join(
+                f"{t.get('stage')}({t.get('script')}, PID={t.get('pid')})"
+                for t in active_bg
+                if isinstance(t, dict)
+            )
+            if bg_desc:
+                logger.info("ENV", f"🛰️ 检测到该会话已有运行中的云端后台任务: {bg_desc}")
         if not state.get("drive_mounted"):
             runner.mount_drive(drive_mount)
             state["drive_mounted"] = True
@@ -1231,6 +2110,7 @@ def ensure_tts_deps_ready(
                 "INSTALL_ASR_DEPS": "0" if args.asr_mode == "off" else "1",
                 "ENABLE_FLASH_ATTN": "1" if args.enable_flash_attn else "0",
             },
+            detached=True,
         )
     else:
         logger.info("CELL1", "⏭️ 跳过 Cell1.py（Qwen3-TTS、sox、ffmpeg 与环境档案已就绪）。")
@@ -1641,7 +2521,7 @@ def run_single_job(
             }
             if hf_token:
                 cell3_env["HF_TOKEN"] = hf_token
-            runner.exec_file(CELL3_PATH, stage="CELL3", timeout=0, env_vars=cell3_env)
+            runner.exec_file(CELL3_PATH, stage="CELL3", timeout=0, env_vars=cell3_env, detached=True)
         else:
             logger.info("CELL3", "⏭️ --download-only 模式：跳过 Cell2.py 与 Cell3.py。")
 
@@ -1809,6 +2689,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
         help=f"colab CLI 底层建连/HTTP 请求超时秒数（透传 REQUEST_TIMEOUT，默认: {DEFAULT_COLAB_REQUEST_TIMEOUT}）",
     )
+    session_group.add_argument(
+        "--poll-interval",
+        type=float,
+        default=float(os.environ.get("COLAB_POLL_INTERVAL", str(DEFAULT_POLL_INTERVAL))),
+        help=f"云端后台长任务（Cell1/Cell3）增量日志轮询间隔秒数（默认: {DEFAULT_POLL_INTERVAL:g}）",
+    )
+    session_group.add_argument(
+        "--poll-max-failures",
+        type=int,
+        default=int(os.environ.get("COLAB_POLL_MAX_FAILURES", str(DEFAULT_POLL_MAX_FAILURES))),
+        help=f"云端后台任务轮询连续通信异常的最大自动重连次数（默认: {DEFAULT_POLL_MAX_FAILURES}）",
+    )
+    session_group.add_argument(
+        "--foreground-exec",
+        action="store_true",
+        help="强制以旧版前台直连模式执行 Cell1/Cell3（默认启用云端独立后台 + 增量轮询防断连模式）",
+    )
     session_group.add_argument("--high-mem", action="store_true", help="申请高内存运行时")
     session_group.add_argument("--stop", action="store_true", help="任务结束后自动释放 GPU（无输入时直接关闭会话）")
     session_group.add_argument("--force-setup", action="store_true", help="强制重跑 Cell1.py")
@@ -1894,6 +2791,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--max-retries 必须为正整数")
     if args.request_timeout <= 0:
         parser.error("--request-timeout 必须为正整数")
+    if args.poll_interval <= 0:
+        parser.error("--poll-interval 必须大于 0")
+    if args.poll_max_failures <= 0:
+        parser.error("--poll-max-failures 必须为正整数")
     if args.chunk_max_chars < args.chunk_target_chars or args.chunk_target_chars < args.chunk_min_chars:
         parser.error("必须满足 --chunk-min-chars <= --chunk-target-chars <= --chunk-max-chars")
     return args
@@ -1948,6 +2849,9 @@ def main(argv: list[str] | None = None) -> int:
         exec_retries=args.exec_retries,
         exec_retry_delay=args.exec_retry_delay,
         request_timeout=args.request_timeout,
+        poll_interval=args.poll_interval,
+        poll_max_failures=args.poll_max_failures,
+        foreground_exec=args.foreground_exec,
         filter_remote_noise=not args.verbose_remote,
         dry_run=args.dry_run,
     )
