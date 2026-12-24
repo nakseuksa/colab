@@ -67,6 +67,7 @@ DEFAULT_GPU_RETRY_DELAY = 10.0
 DEFAULT_EXEC_RETRIES = 3
 DEFAULT_EXEC_RETRY_DELAY = 5.0
 DEFAULT_HANG_GRACE_SECONDS = 5.0
+DEFAULT_COLAB_REQUEST_TIMEOUT = 30
 
 DEFAULT_DRIVE_MOUNT = "/content/drive"
 DEFAULT_DRIVE_ROOT = "/content/drive/MyDrive"
@@ -586,6 +587,7 @@ class ColabRunner:
         exec_retries: int = DEFAULT_EXEC_RETRIES,
         exec_retry_delay: float = DEFAULT_EXEC_RETRY_DELAY,
         hang_grace_seconds: float = DEFAULT_HANG_GRACE_SECONDS,
+        request_timeout: int = DEFAULT_COLAB_REQUEST_TIMEOUT,
         filter_remote_noise: bool = True,
         dry_run: bool = False,
     ) -> None:
@@ -601,6 +603,7 @@ class ColabRunner:
         self.exec_retries = max(1, exec_retries)
         self.exec_retry_delay = max(0.0, exec_retry_delay)
         self.hang_grace_seconds = max(1.0, hang_grace_seconds)
+        self.request_timeout = max(1, int(request_timeout))
         self.filter_remote_noise = filter_remote_noise
         self.dry_run = dry_run
         self.session_active = False
@@ -642,11 +645,70 @@ class ColabRunner:
         return "RuntimeError: Connection was lost." in ANSI_ESCAPE_RE.sub("", line)
 
     @classmethod
-    def _is_connection_lost_output(cls, text: str) -> bool:
+    def _classify_transient_exec_error(cls, text: str) -> str | None:
         clean = ANSI_ESCAPE_RE.sub("", text)
-        return "RuntimeError: Connection was lost." in clean or (
-            "Connection was lost." in clean and "colab_cli" in clean
-        )
+        if not clean.strip():
+            return None
+        if cls._detect_ipython_exception(clean) is not None:
+            return None
+        if cls._is_auth_error(clean):
+            return None
+
+        collapsed = re.sub(r"\s+", " ", clean)
+        if "appears to be lost (404/401)" in collapsed or re.search(
+            r"\b(?:401|403|404)\s+(?:Client Error|Unauthorized|Forbidden|Not Found)\b",
+            collapsed,
+            re.IGNORECASE,
+        ):
+            return None
+
+        if "RuntimeError: Connection was lost." in collapsed or (
+            "Connection was lost." in collapsed
+            and ("colab_cli" in collapsed or "jupyter_kernel_client" in collapsed)
+        ):
+            return "WebSocket 瞬断 (Connection was lost)"
+
+        if re.search(
+            r"\b(?:ReadTimeout|ReadTimeoutError|ConnectTimeout|ConnectTimeoutError)\b"
+            r"|Read timed out\.|Connect timed out\.",
+            collapsed,
+        ):
+            return "Colab 代理请求超时 (ReadTimeout/ConnectTimeout)"
+
+        if re.search(
+            r"\b(?:WebSocketConnectionClosedException|WebSocketTimeoutException|WebSocketProxyException)\b",
+            collapsed,
+        ):
+            return "WebSocket 连接异常"
+
+        if re.search(
+            r"\b(?:RemoteDisconnected|ConnectionResetError|ConnectionAbortedError|ChunkedEncodingError|ProtocolError|ProxyError|SSLEOFError)\b"
+            r"|requests\.exceptions\.ConnectionError"
+            r"|(?<!\w)(?:ConnectionError|SSLError):\s*HTTPSConnectionPool",
+            collapsed,
+        ):
+            return "Colab 代理连接中断 (ConnectionError)"
+
+        if re.search(
+            r"\b(?:502|503|504)\s+(?:Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)\b",
+            collapsed,
+            re.IGNORECASE,
+        ) or (
+            ("colab_cli" in collapsed or "r.colab.dev" in collapsed)
+            and re.search(r"\b(?:Bad Gateway|Service Unavailable|Gateway Timeout)\b", collapsed, re.IGNORECASE)
+        ):
+            return "Colab 代理临时网关错误 (502/503/504)"
+
+        return None
+
+    @classmethod
+    def _is_connection_lost_output(cls, text: str) -> bool:
+        return cls._classify_transient_exec_error(text) is not None
+
+    def _subprocess_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env["REQUEST_TIMEOUT"] = str(self.request_timeout)
+        return env
 
     @staticmethod
     def _is_auth_error(text: str) -> bool:
@@ -711,10 +773,11 @@ class ColabRunner:
             self.logger.info(stage, f"[DRY-RUN] {cmd_str}")
             return subprocess.CompletedProcess(cmd, 0, "", "")
 
-        self.logger.debug(stage, f"CMD_START capture={capture} cmd={cmd_str}")
+        self.logger.debug(stage, f"CMD_START capture={capture} request_timeout={self.request_timeout}s cmd={cmd_str}")
+        sub_env = self._subprocess_env()
         t0 = time.monotonic()
         if capture and not hang_watchdog:
-            proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, check=False)
+            proc = subprocess.run(cmd, input=stdin_text, capture_output=True, text=True, check=False, env=sub_env)
             elapsed = time.monotonic() - t0
             self.logger.debug(stage, f"CMD_END rc={proc.returncode} elapsed={elapsed:.2f}s")
             if proc.stdout:
@@ -733,6 +796,7 @@ class ColabRunner:
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            env=sub_env,
         )
         assert proc_stream.stdout is not None
         if stdin_text is not None and proc_stream.stdin is not None:
@@ -780,6 +844,8 @@ class ColabRunner:
         elapsed = time.monotonic() - t0
         combined = "".join(lines)
         self.logger.debug(stage, f"CMD_END rc={returncode} elapsed={elapsed:.2f}s lines={len(lines)}")
+        if capture and combined.strip() and (returncode != 0 or self._detect_ipython_exception(combined) is not None):
+            self.logger.debug(stage, f"CMD_OUTPUT:\n{ANSI_ESCAPE_RE.sub('', combined).rstrip()}")
         if check and returncode != 0:
             detail = self._extract_concise_error(combined)
             raise PipelineError(f"命令执行失败 (exit={returncode}, 耗时 {elapsed:.1f}s): {cmd_str}\n{detail}")
@@ -814,21 +880,27 @@ class ColabRunner:
 
             if res.returncode == 0 and remote_exc is None:
                 if attempt > 1:
-                    self.logger.info(stage, f"✅ WebSocket 重连后执行成功（第 {attempt}/{max_attempts} 次尝试）。")
+                    self.logger.info(stage, f"✅ Colab 通信重连后执行成功（第 {attempt}/{max_attempts} 次尝试）。")
                 return res
 
             if res.returncode == 0 and remote_exc is not None:
                 last_res = subprocess.CompletedProcess(res.args, 1, res.stdout, res.stderr)
                 break
 
-            if retry_on_disconnect and self._is_connection_lost_output(combined):
+            transient_reason = self._classify_transient_exec_error(combined) if retry_on_disconnect else None
+            if transient_reason is not None:
                 self.exec_disconnect_retries.append(
-                    {"stage": stage, "attempt": attempt, "elapsed_s": round(time.monotonic() - t0, 2)}
+                    {
+                        "stage": stage,
+                        "attempt": attempt,
+                        "elapsed_s": round(time.monotonic() - t0, 2),
+                        "reason": transient_reason,
+                    }
                 )
                 if attempt < max_attempts:
                     self.logger.warn(
                         stage,
-                        f"⚠️ 检测到 Colab WebSocket 瞬断 (第 {attempt}/{max_attempts} 次)，"
+                        f"⚠️ 检测到 Colab 通信瞬断/超时 [{transient_reason}] (第 {attempt}/{max_attempts} 次)，"
                         f"{self.exec_retry_delay:g}s 后自动重连重试...",
                     )
                     if self.exec_retry_delay > 0:
@@ -1725,8 +1797,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     session_group.add_argument("--gpu-retries", type=int, default=int(os.environ.get("COLAB_GPU_RETRIES", str(DEFAULT_GPU_RETRIES))), help="单 GPU 抢卡重试次数")
     session_group.add_argument("--gpu-retry-delay", type=float, default=float(os.environ.get("COLAB_GPU_RETRY_DELAY", str(DEFAULT_GPU_RETRY_DELAY))), help="抢卡重试间隔秒数")
     session_group.add_argument("--gpu-fallback", default=os.environ.get("COLAB_GPU_FALLBACK", ""), help="自动备选 GPU 顺序，逗号分隔（如 A100,T4）")
-    session_group.add_argument("--exec-retries", type=int, default=int(os.environ.get("COLAB_EXEC_RETRIES", str(DEFAULT_EXEC_RETRIES))), help="WebSocket 瞬断重连次数")
-    session_group.add_argument("--exec-retry-delay", type=float, default=float(os.environ.get("COLAB_EXEC_RETRY_DELAY", str(DEFAULT_EXEC_RETRY_DELAY))), help="WebSocket 断连等待秒数")
+    session_group.add_argument("--exec-retries", type=int, default=int(os.environ.get("COLAB_EXEC_RETRIES", str(DEFAULT_EXEC_RETRIES))), help="Colab 通信瞬断/超时重连次数")
+    session_group.add_argument("--exec-retry-delay", type=float, default=float(os.environ.get("COLAB_EXEC_RETRY_DELAY", str(DEFAULT_EXEC_RETRY_DELAY))), help="Colab 通信断连/超时重试等待秒数")
+    session_group.add_argument(
+        "--request-timeout",
+        type=int,
+        default=int(
+            os.environ.get("COLAB_REQUEST_TIMEOUT")
+            or os.environ.get("REQUEST_TIMEOUT")
+            or DEFAULT_COLAB_REQUEST_TIMEOUT
+        ),
+        help=f"colab CLI 底层建连/HTTP 请求超时秒数（透传 REQUEST_TIMEOUT，默认: {DEFAULT_COLAB_REQUEST_TIMEOUT}）",
+    )
     session_group.add_argument("--high-mem", action="store_true", help="申请高内存运行时")
     session_group.add_argument("--stop", action="store_true", help="任务结束后自动释放 GPU（无输入时直接关闭会话）")
     session_group.add_argument("--force-setup", action="store_true", help="强制重跑 Cell1.py")
@@ -1810,6 +1892,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--batch-size 不能为负数")
     if args.max_retries <= 0:
         parser.error("--max-retries 必须为正整数")
+    if args.request_timeout <= 0:
+        parser.error("--request-timeout 必须为正整数")
     if args.chunk_max_chars < args.chunk_target_chars or args.chunk_target_chars < args.chunk_min_chars:
         parser.error("必须满足 --chunk-min-chars <= --chunk-target-chars <= --chunk-max-chars")
     return args
@@ -1863,6 +1947,7 @@ def main(argv: list[str] | None = None) -> int:
         gpu_fallback=gpu_fallback_list,
         exec_retries=args.exec_retries,
         exec_retry_delay=args.exec_retry_delay,
+        request_timeout=args.request_timeout,
         filter_remote_noise=not args.verbose_remote,
         dry_run=args.dry_run,
     )
