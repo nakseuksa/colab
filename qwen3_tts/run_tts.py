@@ -71,8 +71,9 @@ DEFAULT_GPU_RETRY_DELAY = 10.0
 DEFAULT_EXEC_RETRIES = 3
 DEFAULT_EXEC_RETRY_DELAY = 5.0
 DEFAULT_HANG_GRACE_SECONDS = 5.0
-DEFAULT_COLAB_REQUEST_TIMEOUT = 30
-DEFAULT_POLL_INTERVAL = 5.0
+DEFAULT_COLAB_REQUEST_TIMEOUT = 15
+DEFAULT_POLL_INTERVAL = 15.0
+DEFAULT_POLL_MAX_INTERVAL = 30.0
 DEFAULT_POLL_MAX_FAILURES = 12
 BG_REMOTE_ROOT = "/tmp/qwen3_tts_bg"
 BG_POLL_MAX_CHUNK_BYTES = 131072
@@ -692,7 +693,14 @@ class ColabRunner:
             "Connection was lost." in collapsed
             and ("colab_cli" in collapsed or "jupyter_kernel_client" in collapsed)
         ):
-            return "WebSocket 瞬断 (Connection was lost)"
+            return "WebSocket 建连超时/瞬断 (Connection was lost)"
+
+        if re.search(
+            r"TimeoutError:\s*Timeout waiting for (?:output|reply)\b"
+            r"|no message from the kernel for\s+\d+(?:\.\d+)?s",
+            collapsed,
+        ):
+            return "Colab 内核响应超时 (TimeoutError)"
 
         if re.search(
             r"\b(?:ReadTimeout|ReadTimeoutError|ConnectTimeout|ConnectTimeoutError)\b"
@@ -735,6 +743,10 @@ class ColabRunner:
         env = os.environ.copy()
         env["REQUEST_TIMEOUT"] = str(self.request_timeout)
         return env
+
+    def _startup_overhead_timeout(self, *, extra: float = 15.0) -> float:
+        """为 colab-cli 底层建连（含最多 2 轮 HTTP ReadTimeout 重试+退避 + WS 握手）预留本地宽限。"""
+        return max(45.0, float(self.request_timeout) * 3.0 + extra)
 
     @staticmethod
     def _is_auth_error(text: str) -> bool:
@@ -846,6 +858,7 @@ class ColabRunner:
                 self.logger.warn(
                     stage,
                     f"⚠️ 检测到 colab 子进程在 Connection was lost 后挂起超过 {self.hang_grace_seconds:g}s，自动终止残留进程...",
+                    console=not quiet_debug,
                 )
                 self._terminate_process(proc_stream)
 
@@ -855,6 +868,7 @@ class ColabRunner:
                 self.logger.warn(
                     stage,
                     f"⏱️ 命令超过本地超时上限 ({local_timeout:g}s) 仍无完成响应，正在终止当前 colab 子进程...",
+                    console=not quiet_debug,
                 )
                 self._terminate_process(proc_stream)
 
@@ -1013,7 +1027,7 @@ class ColabRunner:
             args.extend(["--env", f"{k}={v}"])
         effective_local_timeout = local_timeout
         if effective_local_timeout is None and timeout > 0:
-            effective_local_timeout = float(timeout) + max(15.0, float(self.request_timeout))
+            effective_local_timeout = float(timeout) + self._startup_overhead_timeout(extra=15.0)
         return self._run_exec_with_retry(
             args,
             stage=stage,
@@ -1480,7 +1494,7 @@ class ColabRunner:
             stop_code,
             stage=f"{stage}_STOP",
             timeout=15,
-            local_timeout=20.0,
+            local_timeout=max(25.0, float(self.request_timeout) + 10.0),
             capture=True,
             check=False,
             retry_on_disconnect=False,
@@ -1502,12 +1516,18 @@ class ColabRunner:
     ) -> subprocess.CompletedProcess[str]:
         """将长耗时脚本作为云端独立后台进程运行，本地通过短轮询增量拉取日志并自动抗断连。"""
         cmd_repr = [self.colab_bin, "exec", "-s", self.session, "--detached", "-f", str(script_path)]
+        max_poll_interval = max(self.poll_interval, DEFAULT_POLL_MAX_INTERVAL)
         if self.dry_run:
             redacted = redact_env_dict(env_vars or {})
+            poll_desc = (
+                f"{self.poll_interval:g}s->{max_poll_interval:g}s"
+                if max_poll_interval > self.poll_interval
+                else f"{self.poll_interval:g}s"
+            )
             self.logger.info(
                 stage,
                 f"[DRY-RUN] 以云端独立后台模式执行 {script_path.name} "
-                f"(session={self.session}, poll={self.poll_interval:g}s, env_keys={list(redacted.keys())})",
+                f"(session={self.session}, poll={poll_desc}, env_keys={list(redacted.keys())})",
             )
             return subprocess.CompletedProcess(cmd_repr, 0, "", "")
 
@@ -1547,7 +1567,7 @@ class ColabRunner:
             launch_code,
             stage=f"{stage}_LAUNCH",
             timeout=30,
-            local_timeout=max(45.0, float(self.request_timeout) + 15.0),
+            local_timeout=max(65.0, self._startup_overhead_timeout(extra=20.0)),
             capture=True,
             check=True,
             retry_on_disconnect=True,
@@ -1619,14 +1639,22 @@ class ColabRunner:
 
         consecutive_failures = 0
         disconnect_started_at: float | None = None
+        reported_disconnect = False
         poll_count = 0
+        idle_polls = 0
         has_more = False
-        poll_local_timeout = max(35.0, float(self.request_timeout) + 10.0)
+        skip_next_poll_sleep = False
+        poll_local_timeout = max(60.0, self._startup_overhead_timeout(extra=15.0))
 
         try:
             while True:
-                if poll_count > 0 and not has_more:
-                    sleep_s = min(1.5, self.poll_interval) if poll_count == 1 else self.poll_interval
+                if skip_next_poll_sleep:
+                    skip_next_poll_sleep = False
+                elif poll_count > 0 and not has_more:
+                    if poll_count == 1:
+                        sleep_s = min(1.5, self.poll_interval)
+                    else:
+                        sleep_s = min(max_poll_interval, self.poll_interval * (1.5 ** idle_polls))
                     if sleep_s > 0:
                         time.sleep(sleep_s)
 
@@ -1654,20 +1682,34 @@ class ColabRunner:
                 if res.returncode == 0 and poll_info is not None:
                     if consecutive_failures > 0:
                         down_s = time.monotonic() - (disconnect_started_at or poll_t0)
-                        self.logger.info(
-                            stage,
-                            f"✅ 已重新连上云端后台任务（累计中断 {down_s:.1f}s），继续同步实时日志。",
-                        )
+                        if reported_disconnect:
+                            self.logger.info(
+                                stage,
+                                f"✅ 已重新连上云端后台任务（累计中断 {down_s:.1f}s），继续同步实时日志。",
+                            )
+                        else:
+                            self.logger.info(
+                                stage,
+                                f"✅ 偶发轮询抖动已静默恢复（累计中断 {down_s:.1f}s）。",
+                                console=False,
+                            )
                         consecutive_failures = 0
                         disconnect_started_at = None
+                        reported_disconnect = False
 
+                    got_output = False
                     chunk_b64 = str(poll_info.get("chunk_b64") or "")
                     if chunk_b64:
                         raw_bytes = base64.b64decode(chunk_b64)
                         if raw_bytes:
+                            got_output = True
                             _emit_text(decoder.decode(raw_bytes, final=False))
                     offset = int(poll_info.get("offset", offset))
                     has_more = bool(poll_info.get("has_more"))
+                    if got_output or has_more:
+                        idle_polls = 0
+                    elif poll_count >= 3:
+                        idle_polls = min(idle_polls + 1, 8)
 
                     if poll_info.get("finished") and not has_more:
                         _emit_text(decoder.decode(b"", final=True), flush_partial=True)
@@ -1730,17 +1772,28 @@ class ColabRunner:
 
                 base_delay = self.exec_retry_delay if self.exec_retry_delay > 0 else 1.0
                 delay = min(30.0, base_delay * consecutive_failures)
-                self.logger.warn(
-                    stage,
-                    f"⚠️ 检测到 Colab 通信瞬断/超时 [{transient_reason}] "
-                    f"(云端后台任务仍在运行，连续第 {consecutive_failures}/{self.poll_max_failures} 次)，"
-                    f"{delay:g}s 后自动重连拉取进度...",
-                )
-                time.sleep(delay)
-                self.logger.info(
-                    stage,
-                    f"🔄 正在发起第 {consecutive_failures + 1} 次重连拉取云端进度...",
-                )
+                if consecutive_failures == 1:
+                    self.logger.warn(
+                        stage,
+                        f"⚠️ 检测到 Colab 轮询偶发抖动/超时 [{transient_reason}] "
+                        f"(云端后台任务仍在运行，第 1/{self.poll_max_failures} 次，{delay:g}s 后静默重连)...",
+                        console=False,
+                    )
+                    time.sleep(delay)
+                else:
+                    reported_disconnect = True
+                    self.logger.warn(
+                        stage,
+                        f"⚠️ 检测到 Colab 通信瞬断/超时 [{transient_reason}] "
+                        f"(云端后台任务仍在运行，连续第 {consecutive_failures}/{self.poll_max_failures} 次)，"
+                        f"{delay:g}s 后自动重连拉取进度...",
+                    )
+                    time.sleep(delay)
+                    self.logger.info(
+                        stage,
+                        f"🔄 正在发起第 {consecutive_failures + 1} 次重连拉取云端进度...",
+                    )
+                skip_next_poll_sleep = True
         except KeyboardInterrupt:
             self.logger.warn(
                 stage,
@@ -1957,7 +2010,7 @@ class ColabRunner:
             stage="SESSION_STOP",
             capture=False,
             check=False,
-            local_timeout=max(45.0, float(self.request_timeout) + 15.0),
+            local_timeout=max(45.0, float(self.request_timeout) * 2.0 + 15.0),
         )
         self.session_active = False
 
@@ -2015,7 +2068,7 @@ class ColabRunner:
             probe_code,
             stage="PROBE",
             timeout=30,
-            local_timeout=max(35.0, float(self.request_timeout) + 10.0),
+            local_timeout=max(60.0, self._startup_overhead_timeout(extra=15.0)),
             capture=True,
             check=False,
         )
@@ -2687,13 +2740,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             or os.environ.get("REQUEST_TIMEOUT")
             or DEFAULT_COLAB_REQUEST_TIMEOUT
         ),
-        help=f"colab CLI 底层建连/HTTP 请求超时秒数（透传 REQUEST_TIMEOUT，默认: {DEFAULT_COLAB_REQUEST_TIMEOUT}）",
+        help=f"colab CLI 底层单次建连/HTTP 请求超时秒数（透传 REQUEST_TIMEOUT，默认: {DEFAULT_COLAB_REQUEST_TIMEOUT}）",
     )
     session_group.add_argument(
         "--poll-interval",
         type=float,
         default=float(os.environ.get("COLAB_POLL_INTERVAL", str(DEFAULT_POLL_INTERVAL))),
-        help=f"云端后台长任务（Cell1/Cell3）增量日志轮询间隔秒数（默认: {DEFAULT_POLL_INTERVAL:g}）",
+        help=(
+            "云端后台长任务（Cell1/Cell3）增量日志基础轮询间隔秒数"
+            f"（空闲时自适应退避至最高 {DEFAULT_POLL_MAX_INTERVAL:g}s，默认: {DEFAULT_POLL_INTERVAL:g}）"
+        ),
     )
     session_group.add_argument(
         "--poll-max-failures",
