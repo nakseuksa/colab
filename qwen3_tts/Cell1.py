@@ -11,6 +11,7 @@
     HF_CACHE_DIR            : HuggingFace 本地缓存目录（默认 /content/hf_cache）
     LOCAL_WORK_ROOT         : Colab 本地高速盘临时工作目录（默认 /content/qwen3_tts_work）
     QWEN_TTS_SPEC           : qwen-tts 安装版本规范（默认 qwen-tts）
+    NUMPY_SPEC              : numpy 安装版本规范（默认 numpy<2.6，规避 2.6 与 Colab 预装 TF/Numba 兼容问题）
     INSTALL_ASR_DEPS        : 1=安装 faster-whisper 用于两级质检及缺省 ref.txt 转写（默认 1）
     ENABLE_FLASH_ATTN       : 1=在 Ampere+ GPU 上额外尝试安装 flash-attn（默认 0，使用 PyTorch 原生 SDPA 免编译）
     COLAB_AUTO_MOUNT_DRIVE  : 1=未挂载时允许调用 google.colab.drive.mount 交互挂载（网页端适用）
@@ -27,11 +28,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+# 本流水线仅使用 PyTorch 后端；禁用 transformers 隐式导入 Colab 预装的 TensorFlow，
+# 避免 TF 与新版 NumPy 等基础库冲突并加快冷启动。
+os.environ.setdefault("USE_TF", "0")
+os.environ.setdefault("TRANSFORMERS_NO_TF", "1")
+
 DRIVE_MOUNT_POINT = os.environ.get("DRIVE_MOUNT_POINT", "/content/drive")
 TTS_ENV_STATE_FILE = Path(os.environ.get("TTS_ENV_STATE_FILE", "/content/qwen3_tts_env.json"))
 HF_CACHE_DIR = os.environ.get("HF_CACHE_DIR", "/content/hf_cache")
 LOCAL_WORK_ROOT = os.environ.get("LOCAL_WORK_ROOT", "/content/qwen3_tts_work")
 QWEN_TTS_SPEC = os.environ.get("QWEN_TTS_SPEC", "qwen-tts")
+NUMPY_SPEC = os.environ.get("NUMPY_SPEC", "numpy<2.6")
 INSTALL_ASR_DEPS = os.environ.get("INSTALL_ASR_DEPS", "1").strip().lower() not in ("0", "false", "no")
 ENABLE_FLASH_ATTN = os.environ.get("ENABLE_FLASH_ATTN", "0").strip().lower() in ("1", "true", "yes")
 ALLOW_INTERACTIVE_MOUNT = os.environ.get("COLAB_AUTO_MOUNT_DRIVE", "0").strip().lower() in ("1", "true", "yes")
@@ -214,7 +221,7 @@ def install_python_dependencies() -> None:
         "hf_transfer",
         "huggingface_hub",
         "soundfile",
-        "numpy",
+        NUMPY_SPEC,
         "scipy",
         "ebooklib",
         "beautifulsoup4",
@@ -243,6 +250,8 @@ def install_python_dependencies() -> None:
 
 def verify_imports() -> None:
     """安装后快速校验核心模块是否可正常导入。"""
+    import importlib.metadata as importlib_metadata
+
     import qwen_tts  # noqa: F401
     import soundfile  # noqa: F401
     import bs4  # noqa: F401
@@ -250,14 +259,22 @@ def verify_imports() -> None:
     if INSTALL_ASR_DEPS:
         import faster_whisper  # noqa: F401
 
-    print("✅ 核心 Python 模块导入校验通过 (qwen_tts / soundfile / bs4)", flush=True)
+    versions: list[str] = []
+    for pkg in ("qwen-tts", "transformers", "torch", "numpy", "numba"):
+        try:
+            versions.append(f"{pkg}=={importlib_metadata.version(pkg)}")
+        except Exception:
+            pass
+    ver_str = f" | {' '.join(versions)}" if versions else ""
+    print(f"✅ 核心 Python 模块导入校验通过 (qwen_tts / soundfile / bs4){ver_str}", flush=True)
 
 
 def main() -> None:
     t0 = time.monotonic()
     print(
         f"🔎 [Cell1] Python={sys.version.split()[0]} ({sys.executable}) | "
-        f"DRIVE_MOUNT_POINT={DRIVE_MOUNT_POINT} | QWEN_TTS_SPEC={QWEN_TTS_SPEC}",
+        f"DRIVE_MOUNT_POINT={DRIVE_MOUNT_POINT} | QWEN_TTS_SPEC={QWEN_TTS_SPEC} | "
+        f"NUMPY_SPEC={NUMPY_SPEC} | USE_TF={os.environ.get('USE_TF', '')}",
         flush=True,
     )
     ensure_drive_mounted()

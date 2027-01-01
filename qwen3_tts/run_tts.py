@@ -2162,6 +2162,8 @@ def ensure_tts_deps_ready(
                 "LOCAL_WORK_ROOT": args.local_work_root,
                 "INSTALL_ASR_DEPS": "0" if args.asr_mode == "off" else "1",
                 "ENABLE_FLASH_ATTN": "1" if args.enable_flash_attn else "0",
+                "USE_TF": "0",
+                "TRANSFORMERS_NO_TF": "1",
             },
             detached=True,
         )
@@ -2552,6 +2554,8 @@ def run_single_job(
                 "TTS_ENV_STATE_FILE": args.env_state_file,
                 "HF_CACHE_DIR": args.hf_cache_dir,
                 "HF_SKIP_COLAB_SECRETS": "1",
+                "USE_TF": "0",
+                "TRANSFORMERS_NO_TF": "1",
                 "LOCAL_WORK_ROOT": args.local_work_root,
                 "BATCH_SIZE": str(args.batch_size),
                 "PIN_SPEAKER_EMBEDDING": "0" if args.no_pin_speaker else "1",
